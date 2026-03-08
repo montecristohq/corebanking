@@ -17,16 +17,17 @@ type Account struct {
 // AccountVersion is a bi-temporal record of mutable account configuration.
 // A new version is created whenever account_name, status, address, or product changes.
 type AccountVersion struct {
-	VersionID    ID            `json:"version_id"`
-	AccountID    ID            `json:"account_id"`
-	BiTemporalRecord            // vt/st time axes + audit
-	AccountName  string        `json:"account_name"`
+	VersionID     ID            `json:"version_id"`
+	AccountID     ID            `json:"account_id"`
+	BiTemporalRecord             // vt/st time axes + audit
+	AccountName   string        `json:"account_name"`
 	AccountStatus AccountStatus `json:"account_status"`
-	AddressID    ID            `json:"address_id"`    // FK → Address; defines account jurisdiction
-	ProductCode  string        `json:"product_code"`
-	EoDConfigID  ID            `json:"eod_config_id"` // FK → EndOfDayConfig
-	ClosedAt     *time.Time    `json:"closed_at,omitempty"`
-	ChainToken   string        `json:"chain_token"` // tamper-evident chain
+	AddressID     ID            `json:"address_id"`     // FK → Address; defines account jurisdiction
+	ProductCode   string        `json:"product_code"`
+	EoDConfigID   ID            `json:"eod_config_id"`  // FK → EndOfDayConfig
+	SweepOptimise bool          `json:"sweep_optimise"` // if true: cost-optimised EoD sweep order
+	ClosedAt      *time.Time    `json:"closed_at,omitempty"`
+	ChainToken    string        `json:"chain_token"` // tamper-evident chain
 }
 
 // AccountUsabilityState is the derived operational capability level of an account.

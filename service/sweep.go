@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"gitlab.com/possumco/finance"
 	"gitlab.com/possumco/timer"
 
 	"gitlab.com/possumco/corebanking/model"
@@ -158,14 +159,14 @@ func (ss *SweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepReques
 
 	var debitEntryID, creditEntryID, fxConvID model.ID
 
+	srcCurr, _ := finance.Get(srcDef.Currency)
 	if srcDef.Currency == tgtDef.Currency {
 		// Same-currency sweep via PostTransfer.
 		result, err := ss.svc.Ledger.PostTransfer(ctx, PostTransferRequest{
 			AccountID:     rule.AccountID,
 			FromBucketID:  sourceBucketID,
 			ToBucketID:    targetBucketID,
-			AmountMinor:   sweepAmount,
-			Currency:      srcDef.Currency,
+			Amount:        finance.New(sweepAmount, srcCurr),
 			OriginType:    model.OriginSweepExecution,
 			PrincipalID:   req.PrincipalID,
 			CorrelationID: req.CorrelationID,
@@ -210,7 +211,7 @@ func (ss *SweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepReques
 			SourceCurrency:        srcDef.Currency,
 			TargetCurrency:        tgtDef.Currency,
 			FixedSide:             model.FixedSideSource,
-			FixedAmountMinor:      sweepAmount,
+			FixedAmount:           finance.New(sweepAmount, srcCurr),
 			FXProcess:             fxProc,
 		})
 		if err != nil {

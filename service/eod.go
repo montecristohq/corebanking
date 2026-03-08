@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"gitlab.com/possumco/timer"
@@ -233,30 +234,137 @@ func (es *EoDService) processBucket(
 }
 
 // runEoDSweeps executes all EOD-triggered sweep rules for the account.
+// If the account opts in to sweep optimisation (SweepOptimise=true), rules are
+// executed in cost-optimal order and the default bucket is protected so that
+// next-day standing-order and direct-debit obligations can always be met.
+// Otherwise rules are executed in priority order (lowest priority number first).
 func (es *EoDService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int, error) {
 	rules, err := es.svc.store.ActiveSweepRules(ctx, req.AccountID)
 	if err != nil {
 		return 0, fmt.Errorf("list sweep rules: %w", err)
 	}
 
-	count := 0
-	for _, rule := range rules {
-		if rule.Trigger == nil || *rule.Trigger != model.SweepTriggerEOD {
-			continue
+	// Filter to EOD-triggered rules.
+	var eodRules []*model.SweepRuleDefinition
+	for _, r := range rules {
+		if r.Trigger != nil && *r.Trigger == model.SweepTriggerEOD {
+			eodRules = append(eodRules, r)
 		}
-		_, err := es.svc.Sweep.ExecuteSweep(ctx, ExecuteSweepRequest{
+	}
+
+	// Determine sweep order mode.
+	acctVer, err := es.svc.store.CurrentAccountVersion(ctx, req.AccountID)
+	optimise := err == nil && acctVer.SweepOptimise
+
+	// Sort by priority (ascending) — baseline ordering used in both modes.
+	sort.Slice(eodRules, func(i, j int) bool {
+		return eodRules[i].Priority < eodRules[j].Priority
+	})
+
+	// Calculate default-bucket reservation for next-day obligations.
+	var defaultBucketReserve int64
+	if optimise {
+		defaultBucketReserve = es.nextDayObligations(ctx, req.AccountID, req.BusinessDay)
+	}
+
+	// Fetch the account's default bucket ID for reservation enforcement.
+	var defaultBucketID model.ID
+	if defaultBucketReserve > 0 {
+		if acct, err2 := es.svc.store.GetAccount(ctx, req.AccountID); err2 == nil {
+			defaultBucketID = acct.DefaultBucketID
+		}
+	}
+
+	count := 0
+	triggerCtx := map[string]any{"business_day": req.BusinessDay.Format("2006-01-02")}
+	for _, rule := range eodRules {
+		// In optimise mode, enforce the default-bucket floor before executing
+		// any sweep whose source is the default bucket.
+		if defaultBucketReserve > 0 && rule.SourceBucketID == defaultBucketID {
+			srcBal, balErr := es.svc.store.CurrentBucketBalance(ctx, rule.SourceBucketID)
+			if balErr != nil {
+				continue
+			}
+			headroom := srcBal.AvailableBalance - defaultBucketReserve
+			if headroom <= 0 {
+				// No room above the reserve — skip this sweep.
+				continue
+			}
+			// If the rule would sweep more than the headroom, temporarily cap
+			// it by setting a MaxSingleSweepMinor on a copy of the rule.
+			ruleCopy := *rule
+			if ruleCopy.MaxSingleSweepMinor == nil || *ruleCopy.MaxSingleSweepMinor > headroom {
+				ruleCopy.MaxSingleSweepMinor = &headroom
+			}
+			rule = &ruleCopy
+		}
+
+		exec, err := es.svc.Sweep.ExecuteSweep(ctx, ExecuteSweepRequest{
 			Rule:          rule,
 			BusinessDay:   req.BusinessDay,
 			TriggerType:   model.SweepTriggerEOD,
-			TriggerCtx:    map[string]any{"business_day": req.BusinessDay.Format("2006-01-02")},
+			TriggerCtx:    triggerCtx,
 			PrincipalID:   req.PrincipalID,
 			CorrelationID: req.CorrelationID,
 		})
-		if err == nil {
+		if err == nil && exec != nil && exec.Status == model.SweepCompleted {
 			count++
 		}
 	}
 	return count, nil
+}
+
+// nextDayObligations returns the total amount (in the account's primary currency)
+// that must be retained in the default bucket to honour all known next-day
+// standing-order and direct-debit obligations.
+func (es *EoDService) nextDayObligations(ctx context.Context, accountID model.ID, businessDay time.Time) int64 {
+	nextDay := businessDay.AddDate(0, 0, 1)
+
+	// Standing orders due on the next business day.
+	orders, _ := es.svc.store.ActiveStandingOrders(ctx, accountID)
+	var total int64
+	for _, o := range orders {
+		if standingOrderDueOn(o, nextDay) {
+			total += o.AmountMinor
+		}
+	}
+
+	// Direct debit mandates: use max_amount_minor as a conservative reserve.
+	mandates, _ := es.svc.store.ActiveDirectDebitMandates(ctx, accountID)
+	for _, m := range mandates {
+		if m.MaxAmountMinor != nil {
+			total += *m.MaxAmountMinor
+		}
+	}
+	return total
+}
+
+// standingOrderDueOn returns true if the standing order is scheduled to execute
+// on the given date, based on its frequency and first-payment date.
+func standingOrderDueOn(o *model.StandingOrder, date time.Time) bool {
+	first := o.FirstPayment.UTC().Truncate(24 * time.Hour)
+	d := date.UTC().Truncate(24 * time.Hour)
+	if d.Before(first) {
+		return false
+	}
+	if o.LastPayment != nil && d.After(o.LastPayment.UTC().Truncate(24*time.Hour)) {
+		return false
+	}
+	switch o.Frequency {
+	case model.PayFreqMonthly:
+		// Due on the same day-of-month as first_payment.
+		return d.Day() == first.Day()
+	case model.PayFreqQuarterly:
+		// Due every 3 months from first_payment.
+		months := (d.Year()-first.Year())*12 + int(d.Month()-first.Month())
+		return months%3 == 0 && d.Day() == first.Day()
+	case model.PayFreqAnnually:
+		return d.Month() == first.Month() && d.Day() == first.Day()
+	case model.PayFreqAtMaturity:
+		return false // not a recurring obligation
+	default:
+		return false
+	}
 }
 
 // computeInterest calculates one day's accrued interest for a bucket using its

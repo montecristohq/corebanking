@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"gitlab.com/possumco/timer"
 
@@ -257,6 +258,102 @@ func (as *AccountService) ActivateAccount(ctx context.Context, accountID, princi
 		})
 	as.svc.emit(event)
 	return nil
+}
+
+// SetSweepOptimise updates the SweepOptimise flag on the current account version,
+// creating a new version record. When enabled, EoD sweep rules are executed in
+// cost-optimal order and the default bucket is protected to cover next-day
+// standing-order and direct-debit obligations.
+func (as *AccountService) SetSweepOptimise(ctx context.Context, accountID model.ID, enabled bool, principalID, correlationID model.ID) error {
+	timeout := timer.After(ctx, as.svc.opts.TxTimeout)
+	select {
+	case <-timeout:
+		return fmt.Errorf("SetSweepOptimise: %w", errTimeout)
+	default:
+	}
+
+	current, err := as.svc.store.CurrentAccountVersion(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("get current version: %w", err)
+	}
+
+	now := model.Now()
+	last, _ := as.svc.store.LastAccountVersion(ctx, accountID)
+	priorToken := ""
+	if last != nil {
+		priorToken = last.ChainToken
+	}
+	reason := "sweep_optimise disabled"
+	if enabled {
+		reason = "sweep_optimise enabled"
+	}
+	token, _ := as.svc.chain.Seal(map[string]any{
+		"account_id":     accountID,
+		"sweep_optimise": enabled,
+	}, priorToken)
+
+	newVer := &model.AccountVersion{
+		VersionID: model.NewID(),
+		AccountID: accountID,
+		BiTemporalRecord: model.BiTemporalRecord{
+			VtFrom:       now,
+			StFrom:       now,
+			RecordedBy:   principalID,
+			RecordReason: reason,
+		},
+		AccountName:   current.AccountName,
+		AccountStatus: current.AccountStatus,
+		AddressID:     current.AddressID,
+		ProductCode:   current.ProductCode,
+		EoDConfigID:   current.EoDConfigID,
+		SweepOptimise: enabled,
+		ChainToken:    token,
+	}
+	if err := as.svc.store.CloseAccountVersion(ctx, current.VersionID, now, now); err != nil {
+		return fmt.Errorf("close old version: %w", err)
+	}
+	return as.svc.store.InsertAccountVersion(ctx, newVer)
+}
+
+// CreateStandingOrderRequest carries the data for registering a new standing order.
+type CreateStandingOrderRequest struct {
+	AccountID       model.ID
+	PayeeIdentifier map[string]string
+	AmountMinor     int64
+	Currency        string
+	Frequency       model.PaymentFrequency
+	FirstPayment    time.Time
+	LastPayment     *time.Time
+	Reference       string
+	PrincipalID     model.ID
+	CorrelationID   model.ID
+	RecordReason    string
+}
+
+// CreateStandingOrder registers a new standing order on the account.
+func (as *AccountService) CreateStandingOrder(ctx context.Context, req CreateStandingOrderRequest) (*model.StandingOrder, error) {
+	now := model.Now()
+	o := &model.StandingOrder{
+		OrderID:   model.NewID(),
+		AccountID: req.AccountID,
+		BiTemporalRecord: model.BiTemporalRecord{
+			VtFrom:       now,
+			StFrom:       now,
+			RecordedBy:   req.PrincipalID,
+			RecordReason: req.RecordReason,
+		},
+		PayeeIdentifier: req.PayeeIdentifier,
+		AmountMinor:     req.AmountMinor,
+		Currency:        req.Currency,
+		Frequency:       req.Frequency,
+		FirstPayment:    req.FirstPayment,
+		LastPayment:     req.LastPayment,
+		Reference:       req.Reference,
+	}
+	if err := as.svc.store.InsertStandingOrder(ctx, o); err != nil {
+		return nil, fmt.Errorf("insert standing order: %w", err)
+	}
+	return o, nil
 }
 
 // GetAccount returns the account core record.

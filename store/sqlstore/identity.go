@@ -47,11 +47,12 @@ func (s *Store) GetAddress(ctx context.Context, id string) (*model.Address, erro
 
 func scanAddress(row *sql.Row) (*model.Address, error) {
 	var a model.Address
+	var vtFrom, stFrom string
 	var vtTo, stTo, verifiedAt sql.NullString
 	var line2, line3, region, postal, verifiedBy sql.NullString
 	var isVerified int
 	err := row.Scan(
-		&a.AddressID, &a.VtFrom, &vtTo, &a.StFrom, &stTo,
+		&a.AddressID, &vtFrom, &vtTo, &stFrom, &stTo,
 		&a.RecordedBy, &a.RecordReason,
 		&a.AddressType, &a.Line1, &line2, &line3,
 		&a.City, &region, &postal, &a.Country,
@@ -63,6 +64,8 @@ func scanAddress(row *sql.Row) (*model.Address, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.VtFrom, _ = pt(vtFrom)
+	a.StFrom, _ = pt(stFrom)
 	a.VtTo = nullableTS(vtTo)
 	a.StTo = nullableTS(stTo)
 	a.VerifiedAt = nullableTS(verifiedAt)
@@ -72,10 +75,6 @@ func scanAddress(row *sql.Row) (*model.Address, error) {
 	a.Region = region.String
 	a.PostalCode = postal.String
 	a.VerifiedBy = verifiedBy.String
-
-	// Parse times that were stored as strings.
-	if a.VtFrom, _ = pt(a.VtFrom.Format(time.RFC3339Nano)); true {
-	}
 	return &a, nil
 }
 

@@ -14,8 +14,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"gitlab.com/possumco/chainhash"
 )
@@ -81,7 +83,10 @@ func (m *Manager) Seal(data any, priorToken string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("chain: marshal data: %w", err)
 	}
-	prior := tokenToHash(priorToken)
+	prior, err := m.tokenToHash(priorToken)
+	if err != nil {
+		return "", fmt.Errorf("chain: prior token: %w", err)
+	}
 	sh, err := chainhash.NewSigned(payload, prior, m.keyTag, m.privKey)
 	if err != nil {
 		return "", fmt.Errorf("chain: sign hash: %w", err)
@@ -108,19 +113,39 @@ func (m *Manager) Verify(data any, priorToken, token string) bool {
 	if err != nil {
 		return false
 	}
-	prior := tokenToHash(priorToken)
+	prior, err := m.tokenToHash(priorToken)
+	if err != nil {
+		return false
+	}
 	return chainhash.VerifySigned(payload, prior, sh, m.retriever())
 }
 
-// tokenToHash extracts the ChainHash bytes from an existing token.
-// For the genesis record (empty prior token) it returns EmptyPrior.
-func tokenToHash(token string) []byte {
+// tokenToHash extracts the ChainHash bytes from a prior token and verifies its
+// ECDSA signature. For the genesis record (empty prior token) it returns
+// EmptyPrior. Returns an error if the token cannot be decoded or if its
+// signature does not verify — either case indicates tampering.
+func (m *Manager) tokenToHash(token string) ([]byte, error) {
 	if token == "" {
-		return EmptyPrior
+		return EmptyPrior, nil
 	}
 	sh, err := chainhash.Decode(token)
 	if err != nil {
-		return EmptyPrior
+		return nil, fmt.Errorf("chain: decode prior token: %w", err)
 	}
-	return sh.ChainHash
+	// The signing input is header_b64.payload_b64 — the first two dot-separated
+	// parts of the token (Encode() produces header.payload.sig).
+	dot := strings.LastIndex(token, ".")
+	if dot < 0 {
+		return nil, fmt.Errorf("chain: malformed prior token")
+	}
+	sigInput := token[:dot]
+	digest := sha512.Sum512([]byte(sigInput))
+	pub, err := m.retriever()(sh.KeyTag)
+	if err != nil {
+		return nil, fmt.Errorf("chain: retrieve key for prior token: %w", err)
+	}
+	if !ecdsa.VerifyASN1(pub, digest[:], sh.Signature) {
+		return nil, fmt.Errorf("chain: prior token signature invalid (tampering detected)")
+	}
+	return sh.ChainHash, nil
 }

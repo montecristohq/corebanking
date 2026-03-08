@@ -6,6 +6,7 @@ import (
 	"math"
 	"time"
 
+	"gitlab.com/possumco/finance"
 	"gitlab.com/possumco/timer"
 
 	"gitlab.com/possumco/corebanking/model"
@@ -82,7 +83,7 @@ type CreateConversionRequest struct {
 	SourceCurrency        string
 	TargetCurrency        string
 	FixedSide             model.FixedSide
-	FixedAmountMinor      int64
+	FixedAmount           finance.Money // amount on the fixed side (currency embedded)
 	FXProcess             model.FXProcess
 }
 
@@ -106,7 +107,7 @@ func (fs *FXService) CreateConversion(ctx context.Context, req CreateConversionR
 		SourceCurrency:        req.SourceCurrency,
 		TargetCurrency:        req.TargetCurrency,
 		FixedSide:             req.FixedSide,
-		FixedAmountMinor:      req.FixedAmountMinor,
+		FixedAmountMinor:      req.FixedAmount.Amount(),
 		FXProcess:             req.FXProcess,
 		Status:                model.FXStatusPendingRate,
 		StFrom:                now,
@@ -165,18 +166,18 @@ func (fs *FXService) ExecuteConversion(ctx context.Context, req ExecuteConversio
 	}
 
 	// Post the cross-currency debit/credit pair atomically.
+	srcCurr, _ := finance.Get(conv.SourceCurrency)
+	tgtCurr, _ := finance.Get(conv.TargetCurrency)
 	result, err := fs.svc.Ledger.PostFXTransfer(ctx, PostFXTransferRequest{
-		AccountID:         conv.AccountID,
-		FromBucketID:      conv.SourceBucketID,
-		ToBucketID:        conv.TargetBucketID,
-		SourceAmountMinor: sourceMinor,
-		TargetAmountMinor: targetMinor,
-		SourceCurrency:    conv.SourceCurrency,
-		TargetCurrency:    conv.TargetCurrency,
-		FXConvID:          conv.RequestID,
-		PrincipalID:       req.PrincipalID,
-		CorrelationID:     req.CorrelationID,
-		Narrative:         fmt.Sprintf("FX conversion %s→%s @ %.6f", conv.SourceCurrency, conv.TargetCurrency, appliedRate),
+		AccountID:    conv.AccountID,
+		FromBucketID: conv.SourceBucketID,
+		ToBucketID:   conv.TargetBucketID,
+		SourceAmount: finance.New(sourceMinor, srcCurr),
+		TargetAmount: finance.New(targetMinor, tgtCurr),
+		FXConvID:     conv.RequestID,
+		PrincipalID:  req.PrincipalID,
+		CorrelationID: req.CorrelationID,
+		Narrative:    fmt.Sprintf("FX conversion %s→%s @ %.6f", conv.SourceCurrency, conv.TargetCurrency, appliedRate),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("post fx transfer: %w", err)

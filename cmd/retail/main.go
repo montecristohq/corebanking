@@ -8,6 +8,8 @@ import (
 	"log"
 	"time"
 
+	"gitlab.com/possumco/finance"
+
 	"gitlab.com/possumco/corebanking"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
@@ -127,11 +129,11 @@ func main() {
 
 	// ─── 5. Fund the account (external credit) ────────────────────────────
 
+	gbp, _ := finance.Get("GBP")
 	creditResult, err := bank.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:        accountID,
 		BucketID:         defaultBucketID,
-		AmountMinor:      2500_00, // £2,500.00
-		Currency:         "GBP",
+		Amount:           finance.New(2500_00, gbp), // £2,500.00
 		PaymentReference: "SALARY/MARCH",
 		PrincipalID:      principal,
 		CorrelationID:    correlation,
@@ -149,8 +151,7 @@ func main() {
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    savingsBucket.BucketID,
-		AmountMinor:   500_00, // £500.00
-		Currency:      "GBP",
+		Amount:        finance.New(500_00, gbp), // £500.00
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   principal,
 		CorrelationID: correlation,

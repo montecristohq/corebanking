@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"gitlab.com/possumco/finance"
 	"gitlab.com/possumco/timer"
 
 	"gitlab.com/possumco/corebanking/model"
@@ -264,12 +265,12 @@ func (bs *BucketService) CloseBucket(ctx context.Context, req CloseBucketRequest
 		}
 
 		// Post same-currency sweep.
+		curr, _ := finance.Get(def.Currency)
 		_, err = bs.svc.Ledger.PostTransfer(ctx, PostTransferRequest{
 			AccountID:     def.AccountID,
 			FromBucketID:  req.BucketID,
 			ToBucketID:    targetBucketID,
-			AmountMinor:   bal.CurrentBalance,
-			Currency:      def.Currency,
+			Amount:        finance.New(bal.CurrentBalance, curr),
 			OriginType:    model.OriginBucketClosureSweep,
 			PrincipalID:   req.PrincipalID,
 			CorrelationID: req.CorrelationID,

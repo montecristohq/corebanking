@@ -36,14 +36,14 @@ func insertAccountVersion(ctx context.Context, tx *sql.Tx, v *model.AccountVersi
 		INSERT INTO account_version
 		  (version_id,account_id,vt_from,vt_to,st_from,st_to,
 		   recorded_by,record_reason,account_name,account_status,
-		   address_id,product_code,eod_config_id,closed_at,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		   address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		v.VersionID, v.AccountID,
 		ts(v.VtFrom), tsPtr(v.VtTo), ts(v.StFrom), tsPtr(v.StTo),
 		v.RecordedBy, v.RecordReason,
 		v.AccountName, string(v.AccountStatus),
 		nullStr(v.AddressID), v.ProductCode,
-		nullStr(v.EoDConfigID), tsPtr(v.ClosedAt), v.ChainToken,
+		nullStr(v.EoDConfigID), boolInt(v.SweepOptimise), tsPtr(v.ClosedAt), v.ChainToken,
 	)
 	return err
 }
@@ -112,7 +112,7 @@ func (s *Store) CurrentAccountVersion(ctx context.Context, accountID string) (*m
 	row := s.db.QueryRowContext(ctx, `
 		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,account_name,account_status,
-		  address_id,product_code,eod_config_id,closed_at,chain_token
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
 		FROM account_version
 		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL
 		ORDER BY st_from DESC LIMIT 1`, accountID)
@@ -124,7 +124,7 @@ func (s *Store) LastAccountVersion(ctx context.Context, accountID string) (*mode
 	row := s.db.QueryRowContext(ctx, `
 		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,account_name,account_status,
-		  address_id,product_code,eod_config_id,closed_at,chain_token
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
 		FROM account_version
 		WHERE account_id=?
 		ORDER BY st_from DESC LIMIT 1`, accountID)
@@ -135,13 +135,14 @@ func scanAccountVersion(row *sql.Row) (*model.AccountVersion, error) {
 	var v model.AccountVersion
 	var vtTo, stTo, eodConfigID, closedAt, addressID sql.NullString
 	var vtFrom, stFrom string
+	var sweepOptimise int
 	if err := row.Scan(
 		&v.VersionID, &v.AccountID,
 		&vtFrom, &vtTo, &stFrom, &stTo,
 		&v.RecordedBy, &v.RecordReason,
 		&v.AccountName, &v.AccountStatus,
 		&addressID, &v.ProductCode,
-		&eodConfigID, &closedAt, &v.ChainToken,
+		&eodConfigID, &sweepOptimise, &closedAt, &v.ChainToken,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("account_version %w", errNotFound)
@@ -154,8 +155,96 @@ func scanAccountVersion(row *sql.Row) (*model.AccountVersion, error) {
 	v.StTo = nullableTS(stTo)
 	v.AddressID = model.ID(addressID.String)
 	v.EoDConfigID = eodConfigID.String
+	v.SweepOptimise = sweepOptimise != 0
 	v.ClosedAt = nullableTS(closedAt)
 	return &v, nil
+}
+
+// ActiveStandingOrders returns all currently active (not vt/st-closed) standing
+// orders for an account.
+func (s *Store) ActiveStandingOrders(ctx context.Context, accountID string) ([]*model.StandingOrder, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT order_id,account_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,
+		  payee_identifier_json,amount_minor,currency,
+		  frequency,first_payment,last_payment,reference,fx_process
+		FROM standing_order
+		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*model.StandingOrder
+	for rows.Next() {
+		var o model.StandingOrder
+		var vtFrom, stFrom, firstPayment string
+		var vtTo, stTo, lastPayment, reference, fxProcess sql.NullString
+		var payeeJSON string
+		if err := rows.Scan(
+			&o.OrderID, &o.AccountID,
+			&vtFrom, &vtTo, &stFrom, &stTo,
+			&o.RecordedBy, &o.RecordReason,
+			&payeeJSON, &o.AmountMinor, &o.Currency,
+			&o.Frequency, &firstPayment, &lastPayment, &reference, &fxProcess,
+		); err != nil {
+			return nil, err
+		}
+		o.VtFrom, _ = pt(vtFrom)
+		o.StFrom, _ = pt(stFrom)
+		o.VtTo = nullableTS(vtTo)
+		o.StTo = nullableTS(stTo)
+		o.FirstPayment, _ = pt(firstPayment)
+		o.LastPayment = nullableTS(lastPayment)
+		if reference.Valid {
+			o.Reference = reference.String
+		}
+		if fxProcess.Valid {
+			fp := model.FXProcess(fxProcess.String)
+			o.FXProcess = &fp
+		}
+		_ = json.Unmarshal([]byte(payeeJSON), &o.PayeeIdentifier)
+		result = append(result, &o)
+	}
+	return result, rows.Err()
+}
+
+// ActiveDirectDebitMandates returns all currently active direct debit mandates for an account.
+func (s *Store) ActiveDirectDebitMandates(ctx context.Context, accountID string) ([]*model.DirectDebitMandate, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT mandate_id,account_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,
+		  creditor_name,creditor_scheme_id,mandate_reference,max_amount_minor,currency
+		FROM direct_debit_mandate
+		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*model.DirectDebitMandate
+	for rows.Next() {
+		var m model.DirectDebitMandate
+		var vtFrom, stFrom string
+		var vtTo, stTo sql.NullString
+		var maxAmount sql.NullInt64
+		if err := rows.Scan(
+			&m.MandateID, &m.AccountID,
+			&vtFrom, &vtTo, &stFrom, &stTo,
+			&m.RecordedBy, &m.RecordReason,
+			&m.CreditorName, &m.CreditorSchemeID, &m.MandateReference,
+			&maxAmount, &m.Currency,
+		); err != nil {
+			return nil, err
+		}
+		m.VtFrom, _ = pt(vtFrom)
+		m.StFrom, _ = pt(stFrom)
+		m.VtTo = nullableTS(vtTo)
+		m.StTo = nullableTS(stTo)
+		if maxAmount.Valid {
+			m.MaxAmountMinor = &maxAmount.Int64
+		}
+		result = append(result, &m)
+	}
+	return result, rows.Err()
 }
 
 // InsertAccountVersion inserts a new account version (e.g. status change).
@@ -244,6 +333,32 @@ func (s *Store) CurrentAccountUsability(ctx context.Context, accountID string) (
 		_ = json.Unmarshal([]byte(reasonsJSON.String), &state.BlockingReasons)
 	}
 	return &state, nil
+}
+
+// InsertStandingOrder inserts a standing order record.
+func (s *Store) InsertStandingOrder(ctx context.Context, o *model.StandingOrder) error {
+	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
+		payeeJSON, _ := json.Marshal(o.PayeeIdentifier)
+		var fxProc sql.NullString
+		if o.FXProcess != nil {
+			fxProc = sql.NullString{String: string(*o.FXProcess), Valid: true}
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO standing_order
+			  (order_id,account_id,vt_from,vt_to,st_from,st_to,
+			   recorded_by,record_reason,
+			   payee_identifier_json,amount_minor,currency,
+			   frequency,first_payment,last_payment,reference,fx_process)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			o.OrderID, o.AccountID,
+			ts(o.VtFrom), tsPtr(o.VtTo), ts(o.StFrom), tsPtr(o.StTo),
+			o.RecordedBy, o.RecordReason,
+			string(payeeJSON), o.AmountMinor, o.Currency,
+			string(o.Frequency), ts(o.FirstPayment), tsPtr(o.LastPayment),
+			nullStr(o.Reference), fxProc,
+		)
+		return err
+	})
 }
 
 // InsertExternalIdentifier inserts a new external identifier record.

@@ -1,0 +1,1390 @@
+package service_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"gitlab.com/possumco/finance"
+
+	"gitlab.com/possumco/corebanking/chain"
+	"gitlab.com/possumco/corebanking/model"
+	"gitlab.com/possumco/corebanking/service"
+	"gitlab.com/possumco/corebanking/store/sqlstore"
+)
+
+func openServices(t *testing.T) *service.Services {
+	t.Helper()
+	st, err := sqlstore.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	mgr, err := chain.NewManager("test")
+	if err != nil {
+		t.Fatalf("new chain manager: %v", err)
+	}
+	svc := service.New(st, mgr)
+	t.Cleanup(func() { st.Close() })
+	return svc
+}
+
+func seedAccount(t *testing.T, svc *service.Services, currency string) (identityID, accountID, defaultBucketID model.ID) {
+	t.Helper()
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	idRes, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Service Test User",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatalf("create identity: %v", err)
+	}
+
+	acctRes, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityID: idRes.Identity.IdentityID,
+		AccountName:     "Test",
+		Currency:        currency,
+		PrincipalID:     p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatalf("open account: %v", err)
+	}
+	if err := svc.Account.ActivateAccount(ctx, acctRes.Account.AccountID, p, c); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	return idRes.Identity.IdentityID, acctRes.Account.AccountID, acctRes.DefaultBucket.BucketID
+}
+
+func TestIdentityService_CreateAndVerify(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType:  model.IdentityTypeNaturalPerson,
+		LegalName:     "Alice",
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Identity.IdentityID == "" {
+		t.Error("expected non-empty identity ID")
+	}
+
+	valid, err := svc.Identity.VerifyChain(ctx, res.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !valid {
+		t.Error("chain should be valid")
+	}
+}
+
+func TestAccountService_OpenAndActivate(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+
+	ver, err := svc.Account.CurrentVersion(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.AccountStatus != model.AccountStatusActive {
+		t.Errorf("expected ACTIVE, got %s", ver.AccountStatus)
+	}
+}
+
+func TestAccountService_SetSweepOptimise(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	if err := svc.Account.SetSweepOptimise(ctx, accountID, true, p, c); err != nil {
+		t.Fatal(err)
+	}
+
+	ver, err := svc.Account.CurrentVersion(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ver.SweepOptimise {
+		t.Error("expected SweepOptimise=true")
+	}
+}
+
+func TestAccountService_CreateStandingOrder(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1)
+	o, err := svc.Account.CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
+		AccountID:    accountID,
+		AmountMinor:  1000_00,
+		Currency:     "GBP",
+		Frequency:    model.PayFreqMonthly,
+		FirstPayment: tomorrow,
+		PrincipalID:  model.NewID(),
+		RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.AmountMinor != 1000_00 {
+		t.Errorf("amount: got %d, want 100000", o.AmountMinor)
+	}
+}
+
+func TestBucketService_CreateAndClose(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	bucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:  accountID,
+		Currency:   "GBP",
+		BucketName: "Savings",
+		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("create bucket:", err)
+	}
+
+	// Fund and close.
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: bucket.BucketID,
+		Amount: finance.New(100_00, gbp), PrincipalID: p,
+	})
+
+	if err := svc.Bucket.CloseBucket(ctx, service.CloseBucketRequest{
+		BucketID:       bucket.BucketID,
+		TargetBucketID: defaultBucketID,
+		PrincipalID:    p, CorrelationID: c,
+		RecordReason: "test",
+	}); err != nil {
+		t.Fatal("close bucket:", err)
+	}
+
+	ver, err := svc.Bucket.CurrentVersion(ctx, bucket.BucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.BucketStatus != model.BucketStatusClosed {
+		t.Errorf("expected CLOSED, got %s", ver.BucketStatus)
+	}
+}
+
+func TestLedgerService_PostTransferAndBalance(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(500_00, gbp), PrincipalID: p,
+	})
+
+	_, err := svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+		AccountID:    accountID,
+		FromBucketID: defaultBucketID,
+		ToBucketID:   savings.BucketID,
+		Amount:       finance.New(200_00, gbp),
+		OriginType:   model.OriginOwnerTransfer,
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("post transfer:", err)
+	}
+
+	bal, _ := svc.Ledger.GetBalance(ctx, defaultBucketID)
+	if bal.CurrentBalance != 300_00 {
+		t.Errorf("default balance: got %d, want 30000", bal.CurrentBalance)
+	}
+}
+
+func TestFXService_PublishAndGet(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	rate, err := svc.FX.PublishRate(ctx, service.PublishRateRequest{
+		BaseCurrency:  "GBP",
+		QuoteCurrency: "USD",
+		MidRate:       1.25,
+		BuyRate:       1.24,
+		SellRate:      1.26,
+		Source:        model.FXProcessInternal,
+		ValidFrom:     now.Add(-time.Hour),
+		ValidTo:       now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rate.SellRate != 1.26 {
+		t.Errorf("sell rate: got %f, want 1.26", rate.SellRate)
+	}
+
+	got, err := svc.FX.GetRate(ctx, "GBP", "USD", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateID != rate.RateID {
+		t.Error("rate ID mismatch")
+	}
+}
+
+func TestSweepService_CreateAndList(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	trigger := model.SweepTriggerEOD
+	_, err := svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "Rule1",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID: defaultBucketID, TargetBucketID: savings.BucketID,
+		Trigger:      &trigger,
+		PrincipalID:  p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rules, err := svc.Sweep.ListActiveRules(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 {
+		t.Errorf("expected 1 rule, got %d", len(rules))
+	}
+}
+
+func TestEoDService_RunEoD(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, bucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: bucketID,
+		Amount: finance.New(500_00, gbp), PrincipalID: p,
+	})
+
+	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
+	result, err := svc.EoD.RunEoD(ctx, service.RunEoDRequest{
+		AccountID:   accountID,
+		BusinessDay: businessDay,
+		CutOffUTC:   businessDay.Add(23 * time.Hour),
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Snapshots) == 0 {
+		t.Error("expected at least one snapshot")
+	}
+}
+
+func TestLedgerService_PostExternalCredit(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, bucketID := seedAccount(t, svc, "GBP")
+	p := model.NewID()
+
+	gbp, _ := finance.Get("GBP")
+	res, err := svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID:        accountID,
+		BucketID:         bucketID,
+		Amount:           finance.New(100_00, gbp),
+		PaymentReference: "TEST-001",
+		PrincipalID:      p,
+		Narrative:        "Test credit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Entry.EntryType != model.EntryCredit {
+		t.Errorf("expected CREDIT, got %s", res.Entry.EntryType)
+	}
+
+	// Reversal.
+	reversal, err := svc.Ledger.ReverseEntry(ctx, res.Entry.EntryID, p, model.NewID(), "test reversal")
+	if err != nil {
+		t.Fatal("reverse:", err)
+	}
+	if reversal.EntryType != model.EntryDebit {
+		t.Errorf("reversal should be DEBIT, got %s", reversal.EntryType)
+	}
+}
+
+func TestLedgerService_InsufficientFunds(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	_, err := svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+		AccountID:    accountID,
+		FromBucketID: defaultBucketID,
+		ToBucketID:   savings.BucketID,
+		Amount:       finance.New(100_00, gbp), // default bucket has 0 balance
+		OriginType:   model.OriginOwnerTransfer,
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for insufficient funds")
+	}
+}
+
+func TestFXService_CreateAndExecuteConversion(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Create USD bucket.
+	usdBucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "USD", BucketName: "USD",
+		TypeTraits: []model.BucketTypeTrait{model.TraitForeignCurrency},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fund GBP bucket.
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(5000_00, gbp), PrincipalID: p,
+	})
+
+	// Publish rate.
+	now := time.Now().UTC()
+	svc.FX.PublishRate(ctx, service.PublishRateRequest{
+		BaseCurrency:  "GBP",
+		QuoteCurrency: "USD",
+		MidRate:       1.25, BuyRate: 1.24, SellRate: 1.26,
+		Source:    model.FXProcessInternal,
+		ValidFrom: now.Add(-time.Hour), ValidTo: now.Add(time.Hour),
+	})
+
+	// Create conversion.
+	conv, err := svc.FX.CreateConversion(ctx, service.CreateConversionRequest{
+		AccountID:       accountID,
+		InstructionType: model.FXInstrInterBucket,
+		SourceBucketID:  defaultBucketID,
+		TargetBucketID:  usdBucket.BucketID,
+		SourceCurrency:  "GBP",
+		TargetCurrency:  "USD",
+		FixedSide:       model.FixedSideSource,
+		FixedAmount:     finance.New(1000_00, gbp),
+		FXProcess:       model.FXProcessInternal,
+	})
+	if err != nil {
+		t.Fatal("create conversion:", err)
+	}
+
+	// Execute.
+	executed, err := svc.FX.ExecuteConversion(ctx, service.ExecuteConversionRequest{
+		RequestID:     conv.RequestID,
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("execute conversion:", err)
+	}
+	if executed.Status != model.FXStatusExecuted {
+		t.Errorf("expected EXECUTED, got %s", executed.Status)
+	}
+
+	// GetConversion should return EXECUTED.
+	got, err := svc.FX.GetConversion(ctx, conv.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.FXStatusExecuted {
+		t.Errorf("expected EXECUTED, got %s", got.Status)
+	}
+}
+
+func TestSweepService_ExecuteSweep(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(1000_00, gbp), PrincipalID: p,
+	})
+
+	trigger := model.SweepTriggerEOD
+	amtType := model.SweepAmountFullBalance
+	rule, err := svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "Sweep All",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID: defaultBucketID, TargetBucketID: savings.BucketID,
+		Trigger: &trigger, AmountType: &amtType,
+		PrincipalID: p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := svc.Sweep.ExecuteSweep(ctx, service.ExecuteSweepRequest{
+		Rule:          rule,
+		BusinessDay:   time.Now().UTC().Truncate(24 * time.Hour),
+		TriggerType:   model.SweepTriggerEOD,
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("execute sweep:", err)
+	}
+	if exec.Status != model.SweepCompleted {
+		t.Errorf("expected COMPLETED, got %s", exec.Status)
+	}
+
+	// List executions.
+	execs, err := svc.Sweep.ListExecutions(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(execs) == 0 {
+		t.Error("expected at least one execution record")
+	}
+}
+
+func TestBucketService_GetBalanceAndDefinition(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, _, defaultBucketID := seedAccount(t, svc, "GBP")
+
+	bal, err := svc.Bucket.GetBalance(ctx, defaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.CurrentBalance != 0 {
+		t.Errorf("expected 0 balance, got %d", bal.CurrentBalance)
+	}
+
+	def, err := svc.Bucket.GetDefinition(ctx, defaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !def.IsDefault {
+		t.Error("expected IsDefault=true")
+	}
+}
+
+func TestIdentityService_UpdateLegalName(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Original Name",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ver, err := svc.Identity.UpdateLegalName(ctx, service.UpdateLegalNameRequest{
+		IdentityID:    res.Identity.IdentityID,
+		NewLegalName:  "New Name",
+		VtFrom:        time.Now().UTC(),
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.LegalName != "New Name" {
+		t.Errorf("legal name: got %q, want %q", ver.LegalName, "New Name")
+	}
+}
+
+func TestAccountService_GetAccount(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+
+	acct, err := svc.Account.GetAccount(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.AccountID != accountID {
+		t.Errorf("account ID mismatch")
+	}
+}
+
+func TestBucketService_ListBuckets(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "S1",
+		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	buckets, err := svc.Bucket.ListBuckets(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Should have default + 1 savings bucket.
+	if len(buckets) < 2 {
+		t.Errorf("expected >= 2 buckets, got %d", len(buckets))
+	}
+}
+
+func TestEoDService_GetSnapshot(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, bucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
+	svc.EoD.RunEoD(ctx, service.RunEoDRequest{
+		AccountID:   accountID,
+		BusinessDay: businessDay,
+		CutOffUTC:   businessDay.Add(23 * time.Hour),
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	snap, err := svc.EoD.GetSnapshot(ctx, bucketID, businessDay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.BucketID != bucketID {
+		t.Error("bucket ID mismatch")
+	}
+}
+
+func TestIdentityService_GetAndCurrentVersion(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Test User",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := svc.Identity.GetIdentity(ctx, res.Identity.IdentityID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.IdentityID != res.Identity.IdentityID {
+		t.Error("identity ID mismatch")
+	}
+
+	ver, err := svc.Identity.CurrentVersion(ctx, res.Identity.IdentityID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.LegalName != "Test User" {
+		t.Errorf("legal name: got %q, want %q", ver.LegalName, "Test User")
+	}
+
+	risk, err := svc.Identity.CurrentRisk(ctx, res.Identity.IdentityID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if risk.RiskClassification != model.RiskLow {
+		t.Errorf("risk: got %s, want LOW", risk.RiskClassification)
+	}
+}
+
+func TestIdentityService_AddAddress(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Addr Test",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addr, link, err := svc.Identity.AddAddress(ctx, service.AddAddressRequest{
+		IdentityID:    res.Identity.IdentityID,
+		AddressType:   model.AddressTypeResidential,
+		Role:          model.AddressRoleSecondary,
+		Line1:         "1 Test Street",
+		City:          "London",
+		Country:       "GB",
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr.AddressID == "" {
+		t.Error("expected non-empty address ID")
+	}
+	if link.Role != model.AddressRoleSecondary {
+		t.Errorf("role: got %s, want SECONDARY", link.Role)
+	}
+}
+
+func TestAccountService_CurrentUsability(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	identityID, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Complete a KYC review to trigger usability recompute.
+	rec, err := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextDue := time.Now().UTC().AddDate(1, 0, 0)
+	svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID:      rec.KYCRecordID,
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		Outcome:          model.KYCPass,
+		NextReviewDue:    &nextDue,
+		PrincipalID:      p, CorrelationID: c,
+	})
+
+	state, err := svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state == nil {
+		t.Error("expected non-nil usability state")
+	}
+}
+
+func TestKYCService_RecordCheckAndLatest(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	identityID, _, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	rec, err := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check, err := svc.KYC.RecordCheck(ctx, service.RecordKYCCheckRequest{
+		KYCRecordID: rec.KYCRecordID,
+		CheckType:   model.ReqProofOfIdentity,
+		Provider:    "test-provider",
+		Outcome:     model.CheckPass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.CheckID == "" {
+		t.Error("expected non-empty check ID")
+	}
+
+	latest, err := svc.KYC.LatestRecord(ctx, string(identityID), "GB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.KYCRecordID != rec.KYCRecordID {
+		t.Error("KYC record ID mismatch")
+	}
+}
+
+func TestKYCService_CurrentStatus(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "KYC Status User",
+		PrincipalID:  p, CorrelationID: c,
+	})
+
+	status, err := svc.KYC.CurrentStatus(ctx, res.Identity.IdentityID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No address links → FULL usability (no restricting jurisdictions).
+	if status.OverallLevel != model.UsabilityFull {
+		t.Errorf("expected FULL, got %s", status.OverallLevel)
+	}
+}
+
+func TestLedgerService_GetEntryAndListEntries(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, bucketID := seedAccount(t, svc, "GBP")
+	p := model.NewID()
+
+	gbp, _ := finance.Get("GBP")
+	res, err := svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: bucketID,
+		Amount: finance.New(250_00, gbp), PrincipalID: p,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry, err := svc.Ledger.GetEntry(ctx, res.Entry.EntryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.EntryID != res.Entry.EntryID {
+		t.Error("entry ID mismatch")
+	}
+
+	from := time.Now().UTC().Add(-time.Hour)
+	to := time.Now().UTC().Add(time.Hour)
+	entries, err := svc.Ledger.ListEntries(ctx, bucketID, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Error("expected at least one entry")
+	}
+}
+
+func TestSweepService_FixedAmountSweep(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "Fixed",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(2000_00, gbp), PrincipalID: p,
+	})
+
+	trigger := model.SweepTriggerEOD
+	amtType := model.SweepAmountFixed
+	fixed := int64(500_00)
+	rule, err := svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "Fixed500",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID:  defaultBucketID,
+		TargetBucketID:  savings.BucketID,
+		Trigger:         &trigger,
+		AmountType:      &amtType,
+		FixedAmountMinor: &fixed,
+		PrincipalID:     p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := svc.Sweep.ExecuteSweep(ctx, service.ExecuteSweepRequest{
+		Rule:          rule,
+		BusinessDay:   time.Now().UTC().Truncate(24 * time.Hour),
+		TriggerType:   model.SweepTriggerEOD,
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("execute fixed sweep:", err)
+	}
+	if exec.SweepAmountMinor != 500_00 {
+		t.Errorf("swept: got %d, want 50000", exec.SweepAmountMinor)
+	}
+}
+
+func TestSweepService_ExcessAboveSweep(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "Excess",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(3000_00, gbp), PrincipalID: p,
+	})
+
+	trigger := model.SweepTriggerEOD
+	amtType := model.SweepAmountExcessAbove
+	threshold := int64(1000_00)
+	rule, err := svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "ExcessAbove1000",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID:       defaultBucketID,
+		TargetBucketID:       savings.BucketID,
+		Trigger:              &trigger,
+		AmountType:           &amtType,
+		ThresholdAmountMinor: &threshold,
+		PrincipalID:          p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := svc.Sweep.ExecuteSweep(ctx, service.ExecuteSweepRequest{
+		Rule:          rule,
+		BusinessDay:   time.Now().UTC().Truncate(24 * time.Hour),
+		TriggerType:   model.SweepTriggerEOD,
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("execute excess sweep:", err)
+	}
+	// Excess: 3000 - 1000 = 2000.
+	if exec.SweepAmountMinor != 2000_00 {
+		t.Errorf("swept: got %d, want 200000", exec.SweepAmountMinor)
+	}
+}
+
+func TestEoDService_SweepOptimise(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Enable sweep optimise.
+	svc.Account.SetSweepOptimise(ctx, accountID, true, p, c)
+
+	// Create a standing order due tomorrow.
+	tomorrow := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
+	svc.Account.CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
+		AccountID:    accountID,
+		AmountMinor:  3000_00,
+		Currency:     "GBP",
+		Frequency:    model.PayFreqMonthly,
+		FirstPayment: tomorrow,
+		PrincipalID:  p,
+		RecordReason: "test",
+	})
+
+	// Create savings bucket with sweep rule.
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "Opt",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	trigger := model.SweepTriggerEOD
+	svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "OptSweep",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID: defaultBucketID,
+		TargetBucketID: savings.BucketID,
+		Trigger:        &trigger,
+		PrincipalID:    p, CorrelationID: c, RecordReason: "test",
+	})
+
+	// Fund default bucket with 5000.
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(5000_00, gbp), PrincipalID: p,
+	})
+
+	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
+	_, err := svc.EoD.RunEoD(ctx, service.RunEoDRequest{
+		AccountID:   accountID,
+		BusinessDay: businessDay,
+		CutOffUTC:   businessDay.Add(23 * time.Hour),
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default should retain 3000 (reserve for standing order).
+	bal, err := svc.Ledger.GetBalance(ctx, defaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.CurrentBalance != 3000_00 {
+		t.Errorf("default balance: got %d, want 300000", bal.CurrentBalance)
+	}
+}
+
+func TestBucketService_CreateWithRuleSet(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Create with an explicit rule set → exercises validateRuleSetForTraits.
+	rs := &model.BucketRuleSet{}
+	bucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:   accountID,
+		Currency:    "GBP",
+		BucketName:  "WithRuleSet",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		RuleSet:     rs,
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bucket.BucketID == "" {
+		t.Error("expected non-empty bucket ID")
+	}
+}
+
+func TestKYCService_CompleteWithRecomputeUsability(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	identityID, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	rec, err := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nextDue := time.Now().UTC().AddDate(1, 0, 0)
+	if err := svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID:        rec.KYCRecordID,
+		IdentityID:         identityID,
+		JurisdictionCode:   "GB",
+		Outcome:            model.KYCPass,
+		NextReviewDue:      &nextDue,
+		RecomputeUsability: true,
+		AccountID:          accountID,
+		PrincipalID:        p, CorrelationID: c,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.UsabilityLevel != model.UsabilityFull {
+		t.Errorf("expected FULL, got %s", state.UsabilityLevel)
+	}
+}
+
+func TestKYCService_CurrentStatus_WithAddress(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Status With Addr",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idID := res.Identity.IdentityID
+
+	// Add a secondary address (residential, so IsJurisdictionActive=true).
+	_, _, err = svc.Identity.AddAddress(ctx, service.AddAddressRequest{
+		IdentityID:    idID,
+		AddressType:   model.AddressTypeResidential,
+		Role:          model.AddressRoleSecondary,
+		Line1:         "1 Main St",
+		City:          "London",
+		Country:       "GB",
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	})
+	if err != nil {
+		t.Fatal("add address:", err)
+	}
+
+	// With an active jurisdiction link but no KYC record, status should be restricted.
+	status, err := svc.KYC.CurrentStatus(ctx, idID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Jurisdictions) == 0 {
+		t.Error("expected at least one jurisdiction")
+	}
+}
+
+func TestIdentityService_PromotePrimaryAddress(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Promote Test",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idID := res.Identity.IdentityID
+
+	// Add secondary address.
+	addr, _, err := svc.Identity.AddAddress(ctx, service.AddAddressRequest{
+		IdentityID:    idID,
+		AddressType:   model.AddressTypeResidential,
+		Role:          model.AddressRoleSecondary,
+		Line1:         "1 Test Rd",
+		City:          "London",
+		Country:       "GB",
+		IsVerified:    true,
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	})
+	if err != nil {
+		t.Fatal("add address:", err)
+	}
+
+	// Create KYC record for that jurisdiction so promotion is permitted.
+	rec, err := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       idID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("initiate kyc:", err)
+	}
+	nextDue := time.Now().UTC().AddDate(1, 0, 0)
+	svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID:      rec.KYCRecordID,
+		IdentityID:       idID,
+		JurisdictionCode: "GB",
+		Outcome:          model.KYCPass,
+		NextReviewDue:    &nextDue,
+		PrincipalID:      p, CorrelationID: c,
+	})
+
+	// Promote to primary.
+	if err := svc.Identity.PromotePrimaryAddress(ctx, service.PromotePrimaryAddressRequest{
+		IdentityID:    idID,
+		AddressID:     addr.AddressID,
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	}); err != nil {
+		t.Fatal("promote:", err)
+	}
+}
+
+func TestLedgerService_OriginRestriction(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Create bucket with origin restriction: only owner-transfer debits allowed.
+	rs := &model.BucketRuleSet{
+		AllowedDebitOrigins: []model.OriginType{model.OriginOwnerTransfer},
+	}
+	restricted, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:   accountID,
+		Currency:    "GBP",
+		BucketName:  "Restricted",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		RuleSet:     rs,
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fund the restricted bucket via a credit from default.
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(500_00, gbp), PrincipalID: p,
+	})
+	svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+		AccountID:    accountID,
+		FromBucketID: defaultBucketID,
+		ToBucketID:   restricted.BucketID,
+		Amount:       finance.New(200_00, gbp),
+		OriginType:   model.OriginOwnerTransfer,
+		PrincipalID:  p, CorrelationID: c,
+	})
+
+	// Attempt to debit using a sweep origin (not in AllowedDebitOrigins) → should fail.
+	_, err = svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+		AccountID:    accountID,
+		FromBucketID: restricted.BucketID,
+		ToBucketID:   defaultBucketID,
+		Amount:       finance.New(50_00, gbp),
+		OriginType:   model.OriginSweepExecution,
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected ORIGIN_NOT_PERMITTED error")
+	}
+
+	// Allowed origin should succeed.
+	_, err = svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+		AccountID:    accountID,
+		FromBucketID: restricted.BucketID,
+		ToBucketID:   defaultBucketID,
+		Amount:       finance.New(50_00, gbp),
+		OriginType:   model.OriginOwnerTransfer,
+		PrincipalID:  p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("allowed origin should succeed:", err)
+	}
+}
+
+func TestSweepService_ToTargetSweep(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP", BucketName: "Target",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	gbp, _ := finance.Get("GBP")
+	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: finance.New(5000_00, gbp), PrincipalID: p,
+	})
+
+	trigger := model.SweepTriggerEOD
+	amtType := model.SweepAmountToTarget
+	target := int64(1000_00) // retain 1000 in source; sweep remainder
+	rule, err := svc.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "ToTarget",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID:     defaultBucketID,
+		TargetBucketID:     savings.BucketID,
+		Trigger:            &trigger,
+		AmountType:         &amtType,
+		TargetBalanceMinor: &target,
+		PrincipalID:        p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := svc.Sweep.ExecuteSweep(ctx, service.ExecuteSweepRequest{
+		Rule:          rule,
+		BusinessDay:   time.Now().UTC().Truncate(24 * time.Hour),
+		TriggerType:   model.SweepTriggerEOD,
+		PrincipalID:   p,
+		CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal("execute to-target sweep:", err)
+	}
+	// 5000 - 1000 target = 4000 swept.
+	if exec.SweepAmountMinor != 4000_00 {
+		t.Errorf("swept: got %d, want 400000", exec.SweepAmountMinor)
+	}
+}
+
+func TestBucketService_RuleSetValidationErrors(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// NOTICE_PERIOD without WithdrawalNoticeDays → error.
+	rs := &model.BucketRuleSet{}
+	_, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:   accountID,
+		Currency:    "GBP",
+		BucketName:  "NoticeBad",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitNoticePeriod},
+		RuleSet:     rs,
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for NOTICE_PERIOD without notice days")
+	}
+
+	// FIXED_TERM without MaturityDate → error.
+	_, _, err = svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:   accountID,
+		Currency:    "GBP",
+		BucketName:  "FixedBad",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitFixedTerm},
+		RuleSet:     &model.BucketRuleSet{},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for FIXED_TERM without maturity date")
+	}
+
+	// ESCROW without purpose/condition → error.
+	_, _, err = svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID:   accountID,
+		Currency:    "GBP",
+		BucketName:  "EscrowBad",
+		TypeTraits:  []model.BucketTypeTrait{model.TraitEscrow},
+		RuleSet:     &model.BucketRuleSet{},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for ESCROW without purpose/condition")
+	}
+}
+
+func TestKYCService_CurrentStatus_MultipleOutcomes(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson,
+		LegalName:    "Multi Outcome",
+		PrincipalID:  p, CorrelationID: c,
+	})
+	idID := res.Identity.IdentityID
+
+	// Add a primary-role address.
+	_, _, err := svc.Identity.AddAddress(ctx, service.AddAddressRequest{
+		IdentityID:    idID,
+		AddressType:   model.AddressTypeResidential,
+		Role:          model.AddressRoleSecondary,
+		Line1:         "2 Test Rd",
+		City:          "London",
+		Country:       "GB",
+		PrincipalID:   p,
+		CorrelationID: c,
+		RecordReason:  "test",
+	})
+	if err != nil {
+		t.Fatal("add address:", err)
+	}
+
+	// Initiate KYC (IN_PROGRESS) → exercises outcomeToUsability with KYCInProgress + secondary.
+	svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       idID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+
+	status, err := svc.KYC.CurrentStatus(ctx, idID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// IN_PROGRESS for secondary → LIMITED.
+	if status.OverallLevel != model.UsabilityLimited {
+		t.Errorf("expected LIMITED, got %s", status.OverallLevel)
+	}
+}
+
+func TestKYCService_InitiateAndComplete(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	identityID, _, _ := seedAccount(t, svc, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	rec, err := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		ReviewType:       model.KYCInitial,
+		ReviewMethod:     model.ReviewMethodAutomated,
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Outcome != model.KYCInProgress {
+		t.Errorf("expected IN_PROGRESS, got %s", rec.Outcome)
+	}
+
+	nextDue := time.Now().UTC().AddDate(1, 0, 0)
+	if err := svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID:      rec.KYCRecordID,
+		IdentityID:       identityID,
+		JurisdictionCode: "GB",
+		Outcome:          model.KYCPass,
+		NextReviewDue:    &nextDue,
+		PrincipalID:      p, CorrelationID: c,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

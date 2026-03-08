@@ -8,6 +8,8 @@ import (
 	"log"
 	"time"
 
+	"gitlab.com/possumco/finance"
+
 	"gitlab.com/possumco/corebanking"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
@@ -55,12 +57,13 @@ func main() {
 		log.Fatal(err)
 	}
 
+	gbp, _ := finance.Get("GBP")
+
 	// Fund the default bucket.
 	_, err = bank.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucketID,
-		AmountMinor: 100_000_00, // £100,000.00
-		Currency:    "GBP",
+		Amount:      finance.New(100_000_00, gbp), // £100,000.00
 		PrincipalID: principal,
 	})
 	if err != nil {
@@ -94,8 +97,7 @@ func main() {
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    noticeBucket.BucketID,
-		AmountMinor:   20_000_00, // £20,000.00
-		Currency:      "GBP",
+		Amount:        finance.New(20_000_00, gbp), // £20,000.00
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   principal,
 		CorrelationID: correlation,
@@ -132,8 +134,7 @@ func main() {
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    fixedTermBucket.BucketID,
-		AmountMinor:   50_000_00, // £50,000.00
-		Currency:      "GBP",
+		Amount:        finance.New(50_000_00, gbp), // £50,000.00
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   principal,
 		CorrelationID: correlation,
@@ -212,9 +213,9 @@ func main() {
 		TargetBucketID:        fxBucket.BucketID,
 		SourceCurrency:        "GBP",
 		TargetCurrency:        "USD",
-		FixedSide:             model.FixedSideSource,
-		FixedAmountMinor:      5_000_00, // £5,000.00
-		FXProcess:             model.FXProcessInternal,
+		FixedSide:   model.FixedSideSource,
+		FixedAmount: finance.New(5_000_00, gbp), // £5,000.00
+		FXProcess:   model.FXProcessInternal,
 	})
 	if err != nil {
 		log.Fatal("create conversion:", err)

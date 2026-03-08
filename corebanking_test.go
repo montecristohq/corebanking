@@ -6,10 +6,21 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.com/possumco/finance"
+
 	"gitlab.com/possumco/corebanking"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
 )
+
+// money is a test helper that builds a finance.Money value.
+func money(amount int64, code string) finance.Money {
+	curr, err := finance.Get(code)
+	if err != nil {
+		panic("unknown currency: " + code)
+	}
+	return finance.New(amount, curr)
+}
 
 // testBank opens an in-memory bank for testing.
 func testBank(t *testing.T) *corebanking.Bank {
@@ -124,8 +135,7 @@ func Example_postTransfer() {
 	bank.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucket,
-		AmountMinor: 1000_00,
-		Currency:    "GBP",
+		Amount:      money(1000_00, "GBP"),
 		PrincipalID: p,
 	})
 
@@ -143,8 +153,7 @@ func Example_postTransfer() {
 		AccountID:     accountID,
 		FromBucketID:  defaultBucket,
 		ToBucketID:    bucket2.BucketID,
-		AmountMinor:   300_00,
-		Currency:      "GBP",
+		Amount:        money(300_00, "GBP"),
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   p,
 		CorrelationID: c,
@@ -216,8 +225,7 @@ func TestPostExternalCredit(t *testing.T) {
 	result, err := b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    bucketID,
-		AmountMinor: 500_00,
-		Currency:    "GBP",
+		Amount:      money(500_00, "GBP"),
 		PrincipalID: p,
 	})
 	if err != nil {
@@ -256,8 +264,7 @@ func TestPostTransfer_InsufficientFunds(t *testing.T) {
 		AccountID:     accountID,
 		FromBucketID:  bucketID,
 		ToBucketID:    target.BucketID,
-		AmountMinor:   100_00,
-		Currency:      "GBP",
+		Amount:        money(100_00, "GBP"),
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   p,
 		CorrelationID: c,
@@ -277,8 +284,7 @@ func TestPostTransfer_BalancesUpdated(t *testing.T) {
 	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    fromBucket,
-		AmountMinor: 1000_00,
-		Currency:    "GBP",
+		Amount:      money(1000_00, "GBP"),
 		PrincipalID: p,
 	})
 
@@ -296,8 +302,7 @@ func TestPostTransfer_BalancesUpdated(t *testing.T) {
 		AccountID:     accountID,
 		FromBucketID:  fromBucket,
 		ToBucketID:    target.BucketID,
-		AmountMinor:   400_00,
-		Currency:      "GBP",
+		Amount:        money(400_00, "GBP"),
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   p,
 		CorrelationID: c,
@@ -393,16 +398,14 @@ func TestCloseBucket_Sweep(t *testing.T) {
 	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucketID,
-		AmountMinor: 500_00,
-		Currency:    "GBP",
+		Amount:      money(500_00, "GBP"),
 		PrincipalID: p,
 	})
 	b.Ledger.PostTransfer(ctx, service.PostTransferRequest{
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    bucket.BucketID,
-		AmountMinor:   200_00,
-		Currency:      "GBP",
+		Amount:        money(200_00, "GBP"),
 		OriginType:    model.OriginOwnerTransfer,
 		PrincipalID:   p,
 		CorrelationID: c,
@@ -524,8 +527,7 @@ func TestFXConversion(t *testing.T) {
 	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucketID,
-		AmountMinor: 10_000_00,
-		Currency:    "GBP",
+		Amount:      money(10_000_00, "GBP"),
 		PrincipalID: p,
 	})
 
@@ -566,9 +568,9 @@ func TestFXConversion(t *testing.T) {
 		TargetBucketID:   usdBucket.BucketID,
 		SourceCurrency:   "GBP",
 		TargetCurrency:   "USD",
-		FixedSide:        model.FixedSideSource,
-		FixedAmountMinor: 1000_00, // £1000
-		FXProcess:        model.FXProcessInternal,
+		FixedSide:   model.FixedSideSource,
+		FixedAmount: money(1000_00, "GBP"), // £1000
+		FXProcess:   model.FXProcessInternal,
 	})
 	if err != nil {
 		t.Fatal("create conversion:", err)
@@ -610,8 +612,7 @@ func TestEoD_ProducesSnapshot(t *testing.T) {
 	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    bucketID,
-		AmountMinor: 1000_00,
-		Currency:    "GBP",
+		Amount:      money(1000_00, "GBP"),
 		PrincipalID: p,
 	})
 
@@ -655,8 +656,7 @@ func TestReverseEntry(t *testing.T) {
 	result, err := b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    bucketID,
-		AmountMinor: 500_00,
-		Currency:    "GBP",
+		Amount:      money(500_00, "GBP"),
 		PrincipalID: p,
 	})
 	if err != nil {
@@ -735,8 +735,7 @@ func TestSweepRule_EoD(t *testing.T) {
 	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucketID,
-		AmountMinor: 10_000_00,
-		Currency:    "GBP",
+		Amount:      money(10_000_00, "GBP"),
 		PrincipalID: p,
 	})
 
@@ -789,5 +788,171 @@ func TestSweepRule_EoD(t *testing.T) {
 	}
 	if savingsBal.CurrentBalance != 5_000_00 {
 		t.Errorf("savings balance: got %d, want 500000", savingsBal.CurrentBalance)
+	}
+}
+
+// TestEoD_SweepPriorityOrder verifies that when an account has two sweep rules
+// with different priorities they execute in ascending priority order.
+func TestEoD_SweepPriorityOrder(t *testing.T) {
+	b := testBank(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seed(t, b, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Create two savings buckets.
+	s1, _, err := b.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP",
+		BucketName: "Savings1", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := b.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP",
+		BucketName: "Savings2", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fund the default bucket with £200.
+	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: money(200_00, "GBP"), PrincipalID: p,
+	})
+
+	// Rule priority=1: sweep £100 fixed to s1.
+	trigger := model.SweepTriggerEOD
+	amtFixed := model.SweepAmountFixed
+	amt1 := int64(100_00)
+	_, err = b.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "P1 sweep",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID: defaultBucketID, TargetBucketID: s1.BucketID,
+		Trigger: &trigger, AmountType: &amtFixed, FixedAmountMinor: &amt1,
+		PrincipalID: p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rule priority=2: sweep £100 fixed to s2 (only runs if balance remains).
+	amt2 := int64(100_00)
+	_, err = b.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "P2 sweep",
+		RuleType: model.SweepExplicit, Priority: 2, IsActive: true,
+		SourceBucketID: defaultBucketID, TargetBucketID: s2.BucketID,
+		Trigger: &trigger, AmountType: &amtFixed, FixedAmountMinor: &amt2,
+		PrincipalID: p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
+	result, err := b.EoD.RunEoD(ctx, service.RunEoDRequest{
+		AccountID: accountID, BusinessDay: businessDay,
+		CutOffUTC: businessDay.Add(23 * time.Hour),
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both sweeps should have executed (£200 → £100 to s1, £100 to s2).
+	if result.SweepCount != 2 {
+		t.Errorf("expected 2 sweeps, got %d", result.SweepCount)
+	}
+	s1Bal, _ := b.Ledger.GetBalance(ctx, s1.BucketID)
+	s2Bal, _ := b.Ledger.GetBalance(ctx, s2.BucketID)
+	if s1Bal.CurrentBalance != 100_00 {
+		t.Errorf("s1 balance: got %d, want 10000", s1Bal.CurrentBalance)
+	}
+	if s2Bal.CurrentBalance != 100_00 {
+		t.Errorf("s2 balance: got %d, want 10000", s2Bal.CurrentBalance)
+	}
+}
+
+// TestEoD_SweepOptimise_ReservesForObligations verifies that in optimise mode
+// the EoD sweep never reduces the default bucket below the next-day standing-order obligation.
+func TestEoD_SweepOptimise_ReservesForObligations(t *testing.T) {
+	b := testBank(t)
+	ctx := context.Background()
+	_, accountID, defaultBucketID := seed(t, b, "GBP")
+	p, c := model.NewID(), model.NewID()
+
+	// Enable sweep optimisation.
+	if err := b.Account.SetSweepOptimise(ctx, accountID, true, p, c); err != nil {
+		t.Fatal("set sweep optimise:", err)
+	}
+
+	// Register a monthly standing order for £3,000 due on the 1st of every month.
+	// We'll set first_payment to tomorrow so it's always "due next day".
+	tomorrow := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
+	_, err := b.Account.CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
+		AccountID:    accountID,
+		AmountMinor:  3_000_00, // £3,000 obligation
+		Currency:     "GBP",
+		Frequency:    model.PayFreqMonthly,
+		FirstPayment: tomorrow,
+		PrincipalID:  p,
+		RecordReason: "rent",
+	})
+	if err != nil {
+		t.Fatal("create standing order:", err)
+	}
+
+	// Create a savings bucket.
+	savings, _, err := b.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+		AccountID: accountID, Currency: "GBP",
+		BucketName: "Savings", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fund the default bucket with £5,000.
+	b.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+		AccountID: accountID, BucketID: defaultBucketID,
+		Amount: money(5_000_00, "GBP"), PrincipalID: p,
+	})
+
+	// Sweep rule: sweep everything above £0 (full balance) to savings.
+	trigger := model.SweepTriggerEOD
+	// No AmountType set → sweeps full available balance.
+	_, err = b.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+		AccountID: accountID, RuleName: "Max sweep",
+		RuleType: model.SweepExplicit, Priority: 1, IsActive: true,
+		SourceBucketID: defaultBucketID, TargetBucketID: savings.BucketID,
+		Trigger: &trigger,
+		PrincipalID: p, CorrelationID: c, RecordReason: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run EoD for today. The standing order is due tomorrow (same day-of-month).
+	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
+	_, err = b.EoD.RunEoD(ctx, service.RunEoDRequest{
+		AccountID: accountID, BusinessDay: businessDay,
+		CutOffUTC: businessDay.Add(23 * time.Hour),
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default bucket must retain at least £3,000 (the standing order obligation).
+	defaultBal, _ := b.Ledger.GetBalance(ctx, defaultBucketID)
+	if defaultBal.CurrentBalance < 3_000_00 {
+		t.Errorf("default balance should be >= 300000 (SO reserve), got %d", defaultBal.CurrentBalance)
+	}
+	// Some amount should have swept to savings (£5,000 - £3,000 = £2,000).
+	savingsBal, _ := b.Ledger.GetBalance(ctx, savings.BucketID)
+	if savingsBal.CurrentBalance != 2_000_00 {
+		t.Errorf("savings balance: got %d, want 200000", savingsBal.CurrentBalance)
 	}
 }

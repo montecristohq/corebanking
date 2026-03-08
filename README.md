@@ -1,93 +1,127 @@
 # corebanking
 
+A Go implementation of a core banking platform.
 
+The implementation provides the domain services, persistence layer, and tamper-evident audit infrastructure needed to model retail savings and current accounts in accordance with the [Core Banking Account Specification](docs/core_banking_spec.md) (v1.2.0).
 
-## Getting started
+Specifically it provides the management features for creating and operating accounts which comprise multiple buckets, in which each bucket can have specific traits (e.g. savings accounts, credit accounts etc.), sometimes referred to as pots of jars.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## Overview
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+The platform manages the full lifecycle of banking identities, accounts, and the money movements between them. All data is **bi-temporal** (valid-time + system-time) so every historical state is queryable and every change is auditable. Ledger entries are protected by **ECDSA P-256 signed chain hashes** that make tampering detectable.
 
-## Add your files
+### Architecture
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+```bash
+cmd/
+  compliance/   — compliance & KYC demo scenario
+  retail/       — retail current account demo scenario
+  savings/      — savings account with FX conversion demo scenario
 
+service/        — domain service layer (business logic)
+store/
+  sqlstore/     — SQLite persistence (WAL mode, FK-safe ordering)
+model/          — domain types (bi-temporal, value types, enums)
+chain/          — ECDSA chain-hash integrity manager
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/possumco/corebanking.git
-git branch -M main
-git push -uf origin main
+
+### Data schema
+
+```mermaid
+erDiagram
+    identity ||--o{ identity_version : "versioned"
+    identity ||--o{ identity_risk_version : "risk"
+    identity ||--o{ identity_address : "linked"
+    identity ||--o{ kyc_record : "reviewed"
+    address ||--o{ identity_address : "linked"
+    kyc_record ||--o{ kyc_check : "checks"
+
+    account ||--o{ account_version : "versioned"
+    account ||--o{ account_usability_state : "usability"
+    account ||--o{ standing_order : "payments"
+    identity ||--o{ account : "owns"
+
+    account ||--o{ bucket_definition : "contains"
+    bucket_definition ||--o{ bucket_version : "versioned"
+    bucket_definition ||--o{ bucket_balance : "balance"
+    bucket_definition ||--o{ daily_balance_snapshot : "eod"
+    bucket_rule_set ||--o{ bucket_version : "governs"
+    interest_structure ||--o{ bucket_version : "interest"
+
+    account ||--o{ ledger_entry : "entries"
+    bucket_definition ||--o{ ledger_entry : "entries"
+    transaction ||--o{ ledger_entry : "groups"
+
+    account ||--o{ sweep_rule_definition : "rules"
+    sweep_rule_definition ||--o{ sweep_execution : "history"
+    account ||--o{ fx_conversion_request : "conversions"
+    fx_rate_record }o--o{ fx_conversion_request : "rate"
 ```
 
-## Integrate with your tools
+## Services
 
-* [Set up project integrations](https://gitlab.com/possumco/corebanking/-/settings/integrations)
+| Service | Responsibility |
+| --- | --- |
+| **Identity** | Create and update natural-person / legal-entity identities; address management; KYC-triggered name-change workflow; ECDSA chain verification |
+| **Account** | Open accounts with a default bucket; activate / close; sweep-optimise flag; standing-order management; account usability state |
+| **KYC** | Initiate and complete KYC reviews per jurisdiction; record individual checks; compute aggregate usability level (FULL → BLOCKED) |
+| **Bucket** | Create non-default buckets with composable traits; enforce rule-set constraints; close buckets with residual-balance sweep |
+| **Ledger** | Post transfers, external credits, FX legs, and reversals; per-bucket tamper-evident chain hashes; debit validation (origin, limits, FIXED_TERM lock) |
+| **FX** | Publish exchange rates; create and execute inter-bucket FX conversions |
+| **Sweep** | Define and execute sweep rules (explicit amount types: full, fixed, excess-above, to-target); record immutable execution history |
+| **EoD** | End-of-day processing per account: assign business day, snapshot balances, run sweep rules (priority order or cost-optimised), compute accrued interest |
 
-## Collaborate with your team
+## Key design decisions
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+**Bi-temporal records** — every mutable entity carries `vt_from/vt_to` (valid time) and `st_from/st_to` (system time). Closing a version sets the `_to` timestamps; a new version is inserted for the new state. This enables point-in-time and as-of queries.
 
-## Test and Deploy
+**Composable bucket traits** — buckets are typed by a set of orthogonal traits (`TRANSACTIONAL`, `SAVINGS`, `NOTICE_PERIOD`, `FIXED_TERM`, `FOREIGN_CURRENCY`, `ESCROW`, …). `BucketRuleSet` enforces constraints specific to the active trait combination.
 
-Use the built-in continuous integration in GitLab.
+**ECDSA chain hashes** — the `chain` package seals each version/entry with a signed hash of its content chained to the prior token. Verification detects both field tampering and record reordering.
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+**EoD sweep optimisation** — when `SweepOptimise` is enabled on an account, the EoD sweep reserves the default bucket's next-day standing-order and direct-debit obligations before sweeping any excess to savings buckets, preventing inadvertent payment failures.
 
-***
+**finance.Money** — all externally visible monetary amounts use `gitlab.com/possumco/finance.Money` (amount + currency in one value). The persistence layer stores the constituent `amount_minor` and `currency` columns separately.
 
-# Editing this README
+## Running the demos
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+go run ./cmd/retail      # retail current account scenario
+go run ./cmd/savings     # savings + FX conversion scenario
+go run ./cmd/compliance  # identity / KYC compliance scenario
+```
 
-## Suggestions for a good README
+## Testing
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```bash
+go test ./...                      # run all tests
+go test -cover ./...               # with per-package coverage (all ≥ 70%)
+go test ./store/sqlstore/... -v    # store integration tests (in-memory SQLite)
+```
 
-## Name
-Choose a self-explaining name for your project.
+Coverage summary (representative):
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+| Package | Coverage |
+|---|---|
+| `corebanking` (integration) | ≥ 80% |
+| `chain` | ≥ 83% |
+| `model` | ≥ 80% |
+| `service` | ≥ 70% |
+| `store/sqlstore` | ≥ 79% |
+| `cmd/*` | ≥ 77% |
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## Technical documentation
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Detailed service and data-model documentation lives in [`tech_docs/`](tech_docs/):
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+- [`tech_docs/services/identity/`](tech_docs/services/identity/) — identity & address lifecycle
+- [`tech_docs/services/account/`](tech_docs/services/account/) — account opening, usability, EoD config
+- [`tech_docs/services/bucket/`](tech_docs/services/bucket/) — bucket traits, rule sets, closure
+- [`tech_docs/services/ledger/`](tech_docs/services/ledger/) — transaction model, chain integrity
+- [`tech_docs/services/kyc/`](tech_docs/services/kyc/) — KYC review workflow, jurisdiction rules
+- [`tech_docs/services/fx/`](tech_docs/services/fx/) — FX rate publication, conversion lifecycle
+- [`tech_docs/services/sweep/`](tech_docs/services/sweep/) — sweep rule types, policy engine
+- [`tech_docs/services/eod/`](tech_docs/services/eod/) — end-of-day processing, interest accrual
+- [`tech_docs/data_model/`](tech_docs/data_model/) — physical data model, table definitions, data dictionary
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+The authoritative domain specification is [`docs/core_banking_spec.md`](docs/core_banking_spec.md).

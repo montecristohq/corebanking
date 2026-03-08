@@ -23,15 +23,14 @@ type PostTransferRequest struct {
 	AccountID     model.ID
 	FromBucketID  model.ID
 	ToBucketID    model.ID
-	AmountMinor   int64  // positive amount in the currency's minor units
-	Currency      string // ISO-4217
+	Amount        finance.Money // amount in the currency's minor units (currency embedded)
 	OriginType    model.OriginType
 	PrincipalID   model.ID
 	CorrelationID model.ID
 	Narrative     string
-	FXConvID      model.ID   // set when this transfer is a leg of an FX conversion
-	SweepExecID   model.ID   // set when this transfer is a sweep execution
-	ValueDate     time.Time  // defaults to today if zero
+	FXConvID      model.ID  // set when this transfer is a leg of an FX conversion
+	SweepExecID   model.ID  // set when this transfer is a sweep execution
+	ValueDate     time.Time // defaults to today if zero
 }
 
 // PostTransferResult contains the created ledger entries and updated balances.
@@ -55,7 +54,7 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 	default:
 	}
 
-	if req.AmountMinor <= 0 {
+	if !req.Amount.IsPositive() {
 		return nil, fmt.Errorf("transfer amount must be positive")
 	}
 
@@ -108,7 +107,8 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 	}
 
 	// Currency consistency check.
-	if fromDef.Currency != req.Currency || toDef.Currency != req.Currency {
+	currencyCode := req.Amount.Currency().Code
+	if fromDef.Currency != currencyCode || toDef.Currency != currencyCode {
 		return nil, fmt.Errorf("currency mismatch: use FXService for cross-currency transfers")
 	}
 
@@ -122,17 +122,11 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		return nil, err
 	}
 
-	// Build finance.Money for structured amounts (used for type safety at boundaries).
-	curr, err := finance.Get(req.Currency)
-	if err != nil {
-		return nil, fmt.Errorf("unknown currency %s: %w", req.Currency, err)
-	}
-	amount := finance.New(req.AmountMinor, curr)
-	_ = amount // Available for downstream fee/interest calculations
+	amountMinor := req.Amount.Amount()
 
 	// Compute new balances.
-	newFromBalance := fromBal.CurrentBalance - req.AmountMinor
-	newToBalance := toBal.CurrentBalance + req.AmountMinor
+	newFromBalance := fromBal.CurrentBalance - amountMinor
+	newToBalance := toBal.CurrentBalance + amountMinor
 
 	// Determine overdraft headroom for source.
 	var overdraftLimit int64
@@ -160,11 +154,11 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 	creditID := model.NewID()
 
 	// Compute chain tokens for the two ledger entries.
-	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, req.AmountMinor, fromBal.CurrentBalance, newFromBalance)
+	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, amountMinor, fromBal.CurrentBalance, newFromBalance)
 	if err != nil {
 		return nil, fmt.Errorf("debit chain: %w", err)
 	}
-	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, req.AmountMinor, toBal.CurrentBalance, newToBalance)
+	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, amountMinor, toBal.CurrentBalance, newToBalance)
 	if err != nil {
 		return nil, fmt.Errorf("credit chain: %w", err)
 	}
@@ -188,8 +182,8 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		AccountID:        req.AccountID,
 		TransactionID:    txID,
 		EntryType:        model.EntryDebit,
-		AmountMinor:      req.AmountMinor,
-		Currency:         req.Currency,
+		AmountMinor:      amountMinor,
+		Currency:         currencyCode,
 		OriginType:       req.OriginType,
 		PrincipalID:      req.PrincipalID,
 		BalanceBefore:    fromBal.CurrentBalance,
@@ -210,8 +204,8 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		AccountID:        req.AccountID,
 		TransactionID:    txID,
 		EntryType:        model.EntryCredit,
-		AmountMinor:      req.AmountMinor,
-		Currency:         req.Currency,
+		AmountMinor:      amountMinor,
+		Currency:         currencyCode,
 		OriginType:       req.OriginType,
 		PrincipalID:      req.PrincipalID,
 		BalanceBefore:    toBal.CurrentBalance,
@@ -263,8 +257,8 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 			"transaction_id":  txID,
 			"from_bucket_id":  req.FromBucketID,
 			"to_bucket_id":    req.ToBucketID,
-			"amount_minor":    req.AmountMinor,
-			"currency":        req.Currency,
+			"amount_minor":    amountMinor,
+			"currency":        currencyCode,
 		})
 	ls.svc.emit(event)
 
@@ -282,17 +276,15 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 // are in different currencies. Both entries and both balance updates are written
 // atomically in a single database transaction.
 type PostFXTransferRequest struct {
-	AccountID         model.ID
-	FromBucketID      model.ID
-	ToBucketID        model.ID
-	SourceAmountMinor int64  // amount debited from source bucket (source currency)
-	TargetAmountMinor int64  // amount credited to target bucket (target currency)
-	SourceCurrency    string // ISO-4217
-	TargetCurrency    string // ISO-4217
-	FXConvID          model.ID
-	PrincipalID       model.ID
-	CorrelationID     model.ID
-	Narrative         string
+	AccountID    model.ID
+	FromBucketID model.ID
+	ToBucketID   model.ID
+	SourceAmount finance.Money // amount debited from source bucket (with source currency)
+	TargetAmount finance.Money // amount credited to target bucket (with target currency)
+	FXConvID     model.ID
+	PrincipalID  model.ID
+	CorrelationID model.ID
+	Narrative    string
 }
 
 // PostFXTransferResult holds the created records for an FX transfer.
@@ -315,9 +307,14 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 	default:
 	}
 
-	if req.SourceAmountMinor <= 0 || req.TargetAmountMinor <= 0 {
+	if !req.SourceAmount.IsPositive() || !req.TargetAmount.IsPositive() {
 		return nil, fmt.Errorf("fx transfer amounts must be positive")
 	}
+
+	sourceMinor := req.SourceAmount.Amount()
+	targetMinor := req.TargetAmount.Amount()
+	sourceCurrency := req.SourceAmount.Currency().Code
+	targetCurrency := req.TargetAmount.Currency().Code
 
 	now := model.Now()
 
@@ -339,22 +336,22 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 		return nil, fmt.Errorf("get target bucket: %w", err)
 	}
 
-	newFromBalance := fromBal.CurrentBalance - req.SourceAmountMinor
-	newToBalance := toBal.CurrentBalance + req.TargetAmountMinor
+	newFromBalance := fromBal.CurrentBalance - sourceMinor
+	newToBalance := toBal.CurrentBalance + targetMinor
 
 	if newFromBalance < 0 {
-		return nil, fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance, req.SourceAmountMinor)
+		return nil, fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance, sourceMinor)
 	}
 
 	txID := model.NewID()
 	debitID := model.NewID()
 	creditID := model.NewID()
 
-	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, req.SourceAmountMinor, fromBal.CurrentBalance, newFromBalance)
+	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, sourceMinor, fromBal.CurrentBalance, newFromBalance)
 	if err != nil {
 		return nil, fmt.Errorf("debit chain: %w", err)
 	}
-	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, req.TargetAmountMinor, toBal.CurrentBalance, newToBalance)
+	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, targetMinor, toBal.CurrentBalance, newToBalance)
 	if err != nil {
 		return nil, fmt.Errorf("credit chain: %w", err)
 	}
@@ -378,8 +375,8 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 		AccountID:       req.AccountID,
 		TransactionID:   txID,
 		EntryType:       model.EntryDebit,
-		AmountMinor:     req.SourceAmountMinor,
-		Currency:        req.SourceCurrency,
+		AmountMinor:     sourceMinor,
+		Currency:        sourceCurrency,
 		OriginType:      model.OriginFXConversionLeg,
 		PrincipalID:     req.PrincipalID,
 		BalanceBefore:   fromBal.CurrentBalance,
@@ -398,8 +395,8 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 		AccountID:       req.AccountID,
 		TransactionID:   txID,
 		EntryType:       model.EntryCredit,
-		AmountMinor:     req.TargetAmountMinor,
-		Currency:        req.TargetCurrency,
+		AmountMinor:     targetMinor,
+		Currency:        targetCurrency,
 		OriginType:      model.OriginFXConversionLeg,
 		PrincipalID:     req.PrincipalID,
 		BalanceBefore:   toBal.CurrentBalance,
@@ -450,10 +447,10 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 			"transaction_id":  txID,
 			"from_bucket_id":  req.FromBucketID,
 			"to_bucket_id":    req.ToBucketID,
-			"source_amount":   req.SourceAmountMinor,
-			"target_amount":   req.TargetAmountMinor,
-			"source_currency": req.SourceCurrency,
-			"target_currency": req.TargetCurrency,
+			"source_amount":   sourceMinor,
+			"target_amount":   targetMinor,
+			"source_currency": sourceCurrency,
+			"target_currency": targetCurrency,
 		}))
 
 	return &PostFXTransferResult{
@@ -474,7 +471,7 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 	default:
 	}
 
-	if req.AmountMinor <= 0 {
+	if !req.Amount.IsPositive() {
 		return nil, fmt.Errorf("credit amount must be positive")
 	}
 
@@ -508,8 +505,11 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 		return nil, fmt.Errorf("get balance: %w", err)
 	}
 
-	if bucketDef.Currency != req.Currency {
-		return nil, fmt.Errorf("currency mismatch: bucket is %s, credit is %s", bucketDef.Currency, req.Currency)
+	creditCurrencyCode := req.Amount.Currency().Code
+	creditAmountMinor := req.Amount.Amount()
+
+	if bucketDef.Currency != creditCurrencyCode {
+		return nil, fmt.Errorf("currency mismatch: bucket is %s, credit is %s", bucketDef.Currency, creditCurrencyCode)
 	}
 
 	// Check INVESTMENT_WINDOW trait.
@@ -526,7 +526,7 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 	}
 
 	// Check max balance.
-	newBalance := currentBal.CurrentBalance + req.AmountMinor
+	newBalance := currentBal.CurrentBalance + creditAmountMinor
 	if ruleSet, err := ls.svc.store.GetBucketRuleSet(ctx, bucketVer.RuleSetID); err == nil {
 		if ruleSet.MaxBalance != nil && newBalance > *ruleSet.MaxBalance {
 			return nil, fmt.Errorf("credit would exceed max_balance")
@@ -536,7 +536,7 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 	txID := model.NewID()
 	creditID := model.NewID()
 
-	creditToken, err := ls.computeLedgerChain(ctx, req.BucketID, creditID, txID, model.EntryCredit, req.AmountMinor, currentBal.CurrentBalance, newBalance)
+	creditToken, err := ls.computeLedgerChain(ctx, req.BucketID, creditID, txID, model.EntryCredit, creditAmountMinor, currentBal.CurrentBalance, newBalance)
 	if err != nil {
 		return nil, fmt.Errorf("credit chain: %w", err)
 	}
@@ -560,8 +560,8 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 		AccountID:        req.AccountID,
 		TransactionID:    txID,
 		EntryType:        model.EntryCredit,
-		AmountMinor:      req.AmountMinor,
-		Currency:         req.Currency,
+		AmountMinor:      creditAmountMinor,
+		Currency:         creditCurrencyCode,
 		OriginType:       model.OriginExternalCredit,
 		PrincipalID:      req.PrincipalID,
 		BalanceBefore:    currentBal.CurrentBalance,
@@ -608,8 +608,7 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 type PostExternalCreditRequest struct {
 	AccountID        model.ID
 	BucketID         model.ID
-	AmountMinor      int64
-	Currency         string
+	Amount           finance.Money // amount with embedded currency
 	PaymentReference string
 	PrincipalID      model.ID
 	CorrelationID    model.ID
@@ -758,10 +757,11 @@ func (ls *LedgerService) validateDebit(ctx context.Context, def *model.BucketDef
 	}
 
 	// Single-transaction minimum/maximum.
-	if rs.MinTransactionDebit != nil && req.AmountMinor < *rs.MinTransactionDebit {
+	amt := req.Amount.Amount()
+	if rs.MinTransactionDebit != nil && amt < *rs.MinTransactionDebit {
 		return fmt.Errorf("DEBIT_BELOW_MINIMUM: minimum debit is %d", *rs.MinTransactionDebit)
 	}
-	if rs.MaxTransactionDebit != nil && req.AmountMinor > *rs.MaxTransactionDebit {
+	if rs.MaxTransactionDebit != nil && amt > *rs.MaxTransactionDebit {
 		return fmt.Errorf("DEBIT_ABOVE_MAXIMUM: maximum debit is %d", *rs.MaxTransactionDebit)
 	}
 
@@ -790,7 +790,7 @@ func (ls *LedgerService) validateDebit(ctx context.Context, def *model.BucketDef
 		defer tx.Rollback()
 		dayTotal, err := ls.svc.store.DailyDebitTotal(ctx, tx, def.BucketID, model.Now())
 		_ = tx.Rollback()
-		if err == nil && dayTotal+req.AmountMinor > *rs.DailyDebitLimit {
+		if err == nil && dayTotal+req.Amount.Amount() > *rs.DailyDebitLimit {
 			return fmt.Errorf("DAILY_LIMIT_EXCEEDED: daily debit limit is %d", *rs.DailyDebitLimit)
 		}
 	}

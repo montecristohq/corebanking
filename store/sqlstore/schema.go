@@ -163,21 +163,22 @@ CREATE TABLE IF NOT EXISTS account (
 );
 
 CREATE TABLE IF NOT EXISTS account_version (
-    version_id     TEXT PRIMARY KEY,
-    account_id     TEXT NOT NULL REFERENCES account(account_id),
-    vt_from        TEXT NOT NULL,
-    vt_to          TEXT,
-    st_from        TEXT NOT NULL,
-    st_to          TEXT,
-    recorded_by    TEXT NOT NULL,
-    record_reason  TEXT NOT NULL,
-    account_name   TEXT NOT NULL,
-    account_status TEXT NOT NULL,
-    address_id     TEXT REFERENCES address(address_id),
-    product_code   TEXT NOT NULL,
-    eod_config_id  TEXT,
-    closed_at      TEXT,
-    chain_token    TEXT NOT NULL
+    version_id      TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL REFERENCES account(account_id),
+    vt_from         TEXT NOT NULL,
+    vt_to           TEXT,
+    st_from         TEXT NOT NULL,
+    st_to           TEXT,
+    recorded_by     TEXT NOT NULL,
+    record_reason   TEXT NOT NULL,
+    account_name    TEXT NOT NULL,
+    account_status  TEXT NOT NULL,
+    address_id      TEXT REFERENCES address(address_id),
+    product_code    TEXT NOT NULL,
+    eod_config_id   TEXT,
+    sweep_optimise  INTEGER NOT NULL DEFAULT 0,
+    closed_at       TEXT,
+    chain_token     TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS external_identifier (

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"gitlab.com/possumco/timer"
@@ -368,13 +369,15 @@ func (is *IdentityService) PromotePrimaryAddress(ctx context.Context, req Promot
 
 	now := model.Now()
 
-	// Close the current primary address link.
+	// Close the current primary address link if one exists.
 	currentPrimary, err := is.svc.store.CurrentPrimaryAddress(ctx, req.IdentityID)
-	if err != nil {
+	if err != nil && !strings.Contains(err.Error(), "not found") {
 		return fmt.Errorf("get current primary: %w", err)
 	}
-	if err := is.svc.store.CloseIdentityAddress(ctx, currentPrimary.LinkID, now, now); err != nil {
-		return fmt.Errorf("close old primary: %w", err)
+	if currentPrimary != nil {
+		if err := is.svc.store.CloseIdentityAddress(ctx, currentPrimary.LinkID, now, now); err != nil {
+			return fmt.Errorf("close old primary: %w", err)
+		}
 	}
 
 	// Create a new link with role = PRIMARY for the promoted address.
