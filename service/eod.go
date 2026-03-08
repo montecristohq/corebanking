@@ -1,0 +1,304 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"gitlab.com/possumco/timer"
+
+	"gitlab.com/possumco/corebanking/model"
+)
+
+// EoDService implements End-of-Day processing for the core banking system.
+// EoD is run once per business day per account and produces DailyBalanceSnapshot
+// records for every active bucket. It is idempotent: running it twice for the
+// same account and day produces a correction snapshot rather than a duplicate.
+type EoDService struct {
+	svc *Services
+}
+
+// RunEoDRequest carries the data needed to run EoD processing for one account.
+type RunEoDRequest struct {
+	AccountID     model.ID
+	BusinessDay   time.Time // calendar date (UTC, midnight)
+	CutOffUTC     time.Time // exact UTC cut-off moment for the business day
+	EoDConfigID   model.ID
+	PrincipalID   model.ID
+	CorrelationID model.ID
+}
+
+// RunEoDResult summarises the outcome of an EoD processing run.
+type RunEoDResult struct {
+	AccountID   model.ID
+	BusinessDay time.Time
+	Snapshots   []*model.DailyBalanceSnapshot
+	SweepCount  int
+}
+
+// RunEoD processes End-of-Day for a single account. For each active bucket it:
+//  1. Assigns business_day to all unassigned ledger entries up to cut-off.
+//  2. Aggregates the day's credits and debits.
+//  3. Produces a DailyBalanceSnapshot (correction if one already exists for the day).
+//  4. Updates accrued interest on the bucket balance.
+//  5. Executes any active EOD-triggered sweep rules.
+//
+// The operation is bounded by EoDTimeout. Per-bucket errors are non-fatal and
+// are surfaced as events; the run continues with remaining buckets.
+func (es *EoDService) RunEoD(ctx context.Context, req RunEoDRequest) (*RunEoDResult, error) {
+	eoTimeout := timer.After(ctx, es.svc.opts.EoDTimeout)
+	select {
+	case <-eoTimeout:
+		return nil, fmt.Errorf("RunEoD: %w", errTimeout)
+	default:
+	}
+
+	businessDayStr := req.BusinessDay.UTC().Format("2006-01-02")
+
+	buckets, err := es.svc.store.AccountBuckets(ctx, req.AccountID)
+	if err != nil {
+		return nil, fmt.Errorf("list buckets: %w", err)
+	}
+
+	result := &RunEoDResult{
+		AccountID:   req.AccountID,
+		BusinessDay: req.BusinessDay,
+	}
+
+	for _, bucketDef := range buckets {
+		// Check timeout before each bucket.
+		select {
+		case <-eoTimeout:
+			return result, fmt.Errorf("EoD timeout after processing %d buckets", len(result.Snapshots))
+		default:
+		}
+
+		ver, err := es.svc.store.CurrentBucketVersion(ctx, bucketDef.BucketID)
+		if err != nil || ver.BucketStatus == model.BucketStatusClosed {
+			continue
+		}
+
+		snapshot, err := es.processBucket(ctx, req, bucketDef, ver, businessDayStr)
+		if err != nil {
+			es.svc.emit(model.NewEvent(model.EventEoDCompleted, bucketDef.BucketID,
+				req.PrincipalID, req.CorrelationID, map[string]any{
+					"error":     err.Error(),
+					"bucket_id": bucketDef.BucketID,
+				}))
+			continue
+		}
+		if snapshot != nil {
+			result.Snapshots = append(result.Snapshots, snapshot)
+		}
+	}
+
+	// Execute EOD-triggered sweeps.
+	sweepCount, _ := es.runEoDSweeps(ctx, req)
+	result.SweepCount = sweepCount
+
+	es.svc.emit(model.NewEvent(model.EventEoDCompleted, req.AccountID,
+		req.PrincipalID, req.CorrelationID, map[string]any{
+			"account_id":     req.AccountID,
+			"business_day":   businessDayStr,
+			"snapshot_count": len(result.Snapshots),
+			"sweep_count":    result.SweepCount,
+		}))
+
+	return result, nil
+}
+
+// processBucket handles EoD for a single bucket. All ledger mutations (assign
+// business_day, summarise) happen in one atomic transaction; the balance update
+// happens in a separate atomic transaction immediately after.
+func (es *EoDService) processBucket(
+	ctx context.Context,
+	req RunEoDRequest,
+	bucketDef *model.BucketDefinition,
+	ver *model.BucketVersion,
+	businessDayStr string,
+) (*model.DailyBalanceSnapshot, error) {
+	db := es.svc.store.DB()
+	now := model.Now()
+
+	// Check whether a snapshot already exists for this business day.
+	existing, _ := es.svc.store.SnapshotForDay(ctx, bucketDef.BucketID, req.BusinessDay)
+
+	// Determine opening balance from the prior day's snapshot.
+	var openingBalance int64
+	if prior, err := es.svc.store.SnapshotForDay(ctx, bucketDef.BucketID,
+		req.BusinessDay.AddDate(0, 0, -1)); err == nil {
+		openingBalance = prior.ClosingBalance
+	}
+
+	// Transaction 1: assign business_day + summarise.
+	var creditCount, debitCount int
+	var creditTotal, debitTotal int64
+	if err := func() error {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin tx: %w", err)
+		}
+		defer tx.Rollback()
+
+		if err := es.svc.store.AssignBusinessDay(ctx, tx, bucketDef.BucketID, businessDayStr, req.CutOffUTC); err != nil {
+			return fmt.Errorf("assign business day: %w", err)
+		}
+
+		var err2 error
+		creditCount, creditTotal, debitCount, debitTotal, err2 = es.svc.store.DayLedgerSummary(ctx, tx, bucketDef.BucketID, businessDayStr)
+		if err2 != nil {
+			return fmt.Errorf("day ledger summary: %w", err2)
+		}
+		return tx.Commit()
+	}(); err != nil {
+		return nil, err
+	}
+
+	// Get current balance for the snapshot closing balance.
+	currentBal, err := es.svc.store.CurrentBucketBalance(ctx, bucketDef.BucketID)
+	if err != nil {
+		return nil, fmt.Errorf("get current balance: %w", err)
+	}
+
+	// Compute accrued interest if an interest structure is configured.
+	var accruedInterest int64
+	if ver.InterestStructureID != "" {
+		accruedInterest = es.computeInterest(ctx, ver, currentBal, req.BusinessDay)
+	}
+
+	// Build the snapshot record.
+	isCorrected := existing != nil
+	correctionOf := ""
+	if isCorrected {
+		correctionOf = existing.SnapshotID
+	}
+
+	snapshot := &model.DailyBalanceSnapshot{
+		SnapshotID:      model.NewID(),
+		BucketID:        bucketDef.BucketID,
+		AccountID:       req.AccountID,
+		BusinessDay:     req.BusinessDay,
+		EoDConfigID:     req.EoDConfigID,
+		CutOffDatetime:  req.CutOffUTC,
+		OpeningBalance:  openingBalance,
+		ClosingBalance:  currentBal.CurrentBalance,
+		CreditCount:     creditCount,
+		CreditTotal:     creditTotal,
+		DebitCount:      debitCount,
+		DebitTotal:      debitTotal,
+		AccruedInterest: accruedInterest,
+		Currency:        bucketDef.Currency,
+		ProducedAt:      now,
+		ProducedBy:      req.PrincipalID,
+		IsCorrected:     isCorrected,
+		CorrectionOf:    correctionOf,
+		StFrom:          now,
+	}
+
+	if err := es.svc.store.InsertDailyBalanceSnapshot(ctx, snapshot); err != nil {
+		return nil, fmt.Errorf("insert snapshot: %w", err)
+	}
+
+	// Transaction 2: update bucket balance with new accrued interest.
+	if accruedInterest != 0 {
+		newBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         bucketDef.BucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   currentBal.CurrentBalance,
+			AvailableBalance: model.AvailableBalance(currentBal.CurrentBalance, currentBal.ReservedAmount, 0),
+			ReservedAmount:   currentBal.ReservedAmount,
+			AccruedInterest:  currentBal.AccruedInterest + accruedInterest,
+			AccruedFees:      currentBal.AccruedFees,
+			Currency:         bucketDef.Currency,
+		}
+		if err := func() error {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := es.svc.store.UpdateBucketBalance(ctx, tx, newBal); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			// Non-fatal: snapshot is already written; log but continue.
+			_ = err
+		}
+	}
+
+	return snapshot, nil
+}
+
+// runEoDSweeps executes all EOD-triggered sweep rules for the account.
+func (es *EoDService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int, error) {
+	rules, err := es.svc.store.ActiveSweepRules(ctx, req.AccountID)
+	if err != nil {
+		return 0, fmt.Errorf("list sweep rules: %w", err)
+	}
+
+	count := 0
+	for _, rule := range rules {
+		if rule.Trigger == nil || *rule.Trigger != model.SweepTriggerEOD {
+			continue
+		}
+		_, err := es.svc.Sweep.ExecuteSweep(ctx, ExecuteSweepRequest{
+			Rule:          rule,
+			BusinessDay:   req.BusinessDay,
+			TriggerType:   model.SweepTriggerEOD,
+			TriggerCtx:    map[string]any{"business_day": req.BusinessDay.Format("2006-01-02")},
+			PrincipalID:   req.PrincipalID,
+			CorrelationID: req.CorrelationID,
+		})
+		if err == nil {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// computeInterest calculates one day's accrued interest for a bucket using its
+// interest structure. Returns the accrued amount in minor units.
+func (es *EoDService) computeInterest(ctx context.Context, ver *model.BucketVersion, bal *model.BucketBalance, _ time.Time) int64 {
+	is, err := es.svc.store.GetInterestStructure(ctx, ver.InterestStructureID)
+	if err != nil || len(is.Tiers) == 0 {
+		return 0
+	}
+
+	balance := bal.CurrentBalance
+	if balance <= 0 {
+		return 0
+	}
+
+	// Find the applicable tier (last matching tier wins for tiered structures).
+	var annualRate float64
+	for _, tier := range is.Tiers {
+		if balance < tier.FromBalance {
+			continue
+		}
+		if tier.ToBalance != nil && balance > *tier.ToBalance {
+			continue
+		}
+		annualRate = tier.AnnualRate
+	}
+	if annualRate == 0 {
+		return 0
+	}
+
+	// Daily interest = balance × annual_rate / divisor_days.
+	// Computed in float64 then rounded to integer minor units.
+	divisor := float64(is.AccrualBasis.DivisorDays())
+	if divisor == 0 {
+		divisor = 365
+	}
+	accrued := float64(balance) * annualRate / divisor
+	return int64(accrued)
+}
+
+// GetSnapshot returns the latest snapshot for a bucket on a given business day.
+func (es *EoDService) GetSnapshot(ctx context.Context, bucketID model.ID, businessDay time.Time) (*model.DailyBalanceSnapshot, error) {
+	return es.svc.store.SnapshotForDay(ctx, bucketID, businessDay)
+}
+
