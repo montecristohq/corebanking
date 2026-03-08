@@ -1,6 +1,8 @@
 # KYCService
 
-Package: `service` — `service/kyc.go`
+`KYCService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `kycService` struct in `service/kyc.go`.
+
+Accessed via `bank.KYC()`. To inject a custom implementation pass `service.WithKYCService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages KYC (Know Your Customer) review lifecycle, individual check recording, and account usability state derivation from KYC outcomes.
 
@@ -13,6 +15,15 @@ KYC is performed per-identity, per-jurisdiction. Each review is a `kyc_record` p
 Each review may contain multiple `kyc_check` records (e.g., sanctions screening, PEP screening, document verification). Checks are immutable once recorded.
 
 KYC outcomes drive account usability: the worst outcome across all active jurisdictions (weighted by address role) determines the `AccountUsabilityState`.
+
+---
+
+## Configuration
+
+| Option | Default | Description |
+|---|---|---|
+| `TxTimeout` | 10 s | Per-operation timeout |
+| `WithKYCService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

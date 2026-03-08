@@ -27,7 +27,7 @@ func main() {
 
 	// ─── 1. Create a high-risk identity ───────────────────────────────────
 
-	idResult, err := bank.Identity.Create(ctx, service.CreateIdentityRequest{
+	idResult, err := bank.Identity().Create(ctx, service.CreateIdentityRequest{
 		IdentityType:       model.IdentityTypeNaturalPerson,
 		LegalName:          "Alexandre Dupont",
 		DisplayName:        "Alex",
@@ -43,7 +43,7 @@ func main() {
 	fmt.Printf("Identity created: %s (risk: HIGH)\n", idResult.Version.LegalName)
 
 	// Verify the chain token.
-	valid, err := bank.Identity.VerifyChain(ctx, idResult.Version)
+	valid, err := bank.Identity().VerifyChain(ctx, idResult.Version)
 	if err != nil {
 		log.Fatal("verify chain:", err)
 	}
@@ -51,7 +51,7 @@ func main() {
 
 	// ─── 2. Add a secondary address (triggers KYC for new jurisdiction) ───
 
-	addr, link, err := bank.Identity.AddAddress(ctx, service.AddAddressRequest{
+	addr, link, err := bank.Identity().AddAddress(ctx, service.AddAddressRequest{
 		IdentityID:    identityID,
 		AddressType:   model.AddressTypeResidential,
 		Line1:         "45 Rue de Rivoli",
@@ -73,7 +73,7 @@ func main() {
 	// ─── 3. Initiate KYC for both jurisdictions ───────────────────────────
 
 	// GB jurisdiction (primary).
-	gbKYC, err := bank.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+	gbKYC, err := bank.KYC().InitiateReview(ctx, service.InitiateKYCReviewRequest{
 		IdentityID:       identityID,
 		JurisdictionCode: "GB",
 		ReviewType:       model.KYCInitial,
@@ -87,7 +87,7 @@ func main() {
 	fmt.Printf("GB KYC initiated: %s\n", gbKYC.KYCRecordID[:8])
 
 	// Record individual checks.
-	_, err = bank.KYC.RecordCheck(ctx, service.RecordKYCCheckRequest{
+	_, err = bank.KYC().RecordCheck(ctx, service.RecordKYCCheckRequest{
 		KYCRecordID:       gbKYC.KYCRecordID,
 		RequirementID:     model.NewID(),
 		CheckType:         model.ReqSanctionsScreen,
@@ -102,7 +102,7 @@ func main() {
 	}
 	fmt.Println("Sanctions check recorded: PASS")
 
-	_, err = bank.KYC.RecordCheck(ctx, service.RecordKYCCheckRequest{
+	_, err = bank.KYC().RecordCheck(ctx, service.RecordKYCCheckRequest{
 		KYCRecordID:  gbKYC.KYCRecordID,
 		RequirementID: model.NewID(),
 		CheckType:    model.ReqPEPScreen,
@@ -117,7 +117,7 @@ func main() {
 
 	// Complete GB KYC with pass.
 	nextReview := time.Now().UTC().AddDate(1, 0, 0)
-	if err := bank.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+	if err := bank.KYC().CompleteReview(ctx, service.CompleteKYCReviewRequest{
 		KYCRecordID:       gbKYC.KYCRecordID,
 		IdentityID:        identityID,
 		JurisdictionCode:  "GB",
@@ -133,7 +133,7 @@ func main() {
 	fmt.Println("GB KYC completed: PASS (enhanced)")
 
 	// FR jurisdiction (secondary address).
-	frKYC, err := bank.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+	frKYC, err := bank.KYC().InitiateReview(ctx, service.InitiateKYCReviewRequest{
 		IdentityID:       identityID,
 		JurisdictionCode: "FR",
 		ReviewType:       model.KYCInitial,
@@ -145,7 +145,7 @@ func main() {
 		log.Fatal("initiate FR KYC:", err)
 	}
 
-	if err := bank.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+	if err := bank.KYC().CompleteReview(ctx, service.CompleteKYCReviewRequest{
 		KYCRecordID:      frKYC.KYCRecordID,
 		IdentityID:       identityID,
 		JurisdictionCode: "FR",
@@ -160,7 +160,7 @@ func main() {
 
 	// ─── 4. Promote French address to primary ─────────────────────────────
 
-	if err := bank.Identity.PromotePrimaryAddress(ctx, service.PromotePrimaryAddressRequest{
+	if err := bank.Identity().PromotePrimaryAddress(ctx, service.PromotePrimaryAddressRequest{
 		IdentityID:    identityID,
 		AddressID:     addr.AddressID,
 		PrincipalID:   principal,
@@ -173,7 +173,7 @@ func main() {
 
 	// ─── 5. Legal name change ─────────────────────────────────────────────
 
-	newVersion, err := bank.Identity.UpdateLegalName(ctx, service.UpdateLegalNameRequest{
+	newVersion, err := bank.Identity().UpdateLegalName(ctx, service.UpdateLegalNameRequest{
 		IdentityID:    identityID,
 		NewLegalName:  "Alexandre Dupont-Martin",
 		VtFrom:        time.Now().UTC(),
@@ -187,7 +187,7 @@ func main() {
 	fmt.Printf("Legal name updated: %s\n", newVersion.LegalName)
 
 	// Verify the new version's chain.
-	valid, err = bank.Identity.VerifyChain(ctx, newVersion)
+	valid, err = bank.Identity().VerifyChain(ctx, newVersion)
 	if err != nil {
 		log.Fatal("verify chain:", err)
 	}
@@ -195,7 +195,7 @@ func main() {
 
 	// ─── 6. Print KYC status ──────────────────────────────────────────────
 
-	status, err := bank.KYC.CurrentStatus(ctx, identityID)
+	status, err := bank.KYC().CurrentStatus(ctx, identityID)
 	if err != nil {
 		log.Fatal("KYC status:", err)
 	}
@@ -209,7 +209,7 @@ func main() {
 
 	// ─── 7. Risk reclassification ─────────────────────────────────────────
 
-	currentRisk, _ := bank.Identity.CurrentRisk(ctx, identityID)
+	currentRisk, _ := bank.Identity().CurrentRisk(ctx, identityID)
 	fmt.Printf("\nCurrent risk classification: %s\n", currentRisk.RiskClassification)
 }
 

@@ -11,38 +11,38 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// SweepService manages sweep rule definitions and executes sweep operations.
-type SweepService struct {
+// sweepService is the default implementation of SweepService.
+type sweepService struct {
 	svc *Services
 }
 
 // CreateSweepRuleRequest carries data for creating a new sweep rule.
 type CreateSweepRuleRequest struct {
-	AccountID            model.ID
-	RuleName             string
-	RuleType             model.SweepRuleType
-	Priority             int
-	IsActive             bool
-	SourceBucketID       model.ID
-	TargetBucketID       model.ID
-	Trigger              *model.SweepTrigger
-	AmountType           *model.SweepAmountType
-	FixedAmountMinor     *int64
-	ThresholdAmountMinor *int64
-	TargetBalanceMinor   *int64
-	Schedule             string
-	FXProcess            *model.FXProcess
-	PolicyID             model.ID
-	PolicyParameters     map[string]string
-	MaxSingleSweepMinor  *int64
-	MinSingleSweepMinor  *int64
-	PrincipalID          model.ID
-	CorrelationID        model.ID
-	RecordReason         string
+	AccountID            model.ID               // account to which this rule belongs
+	RuleName             string                 // human-readable name for the rule
+	RuleType             model.SweepRuleType    // EXPLICIT (specific buckets) or POLICY_DRIVEN (algorithm)
+	Priority             int                    // evaluation order; lower number = evaluated first
+	IsActive             bool                   // whether the rule is enabled for automatic execution
+	SourceBucketID       model.ID               // source (debit) bucket; required for EXPLICIT rules
+	TargetBucketID       model.ID               // destination (credit) bucket; required for EXPLICIT rules
+	Trigger              *model.SweepTrigger    // when the rule fires (EOD, BALANCE_THRESHOLD, etc.); nil = manual
+	AmountType           *model.SweepAmountType // how the sweep amount is calculated; nil = full balance
+	FixedAmountMinor     *int64                 // required when AmountType is FIXED
+	ThresholdAmountMinor *int64                 // required when AmountType is EXCESS_ABOVE_THRESHOLD
+	TargetBalanceMinor   *int64                 // required when AmountType is TO_TARGET_BALANCE
+	Schedule             string                 // cron expression for SCHEDULE trigger (optional)
+	FXProcess            *model.FXProcess       // FX execution process for cross-currency sweeps (optional)
+	PolicyID             model.ID               // FK → SweepPolicy; required for POLICY_DRIVEN rules
+	PolicyParameters     map[string]string      // overrides for configurable policy parameters (optional)
+	MaxSingleSweepMinor  *int64                 // upper clamp on sweep amount in minor units; nil = no limit
+	MinSingleSweepMinor  *int64                 // if calculated amount < this value the sweep is skipped; nil = no minimum
+	PrincipalID          model.ID               // operator or system identity performing the action
+	CorrelationID        model.ID               // trace ID linking this request to an originating event
+	RecordReason         string                 // audit note explaining the reason for creating the rule
 }
 
 // CreateSweepRule creates a new sweep rule definition.
-func (ss *SweepService) CreateSweepRule(ctx context.Context, req CreateSweepRuleRequest) (*model.SweepRuleDefinition, error) {
+func (ss *sweepService) CreateSweepRule(ctx context.Context, req CreateSweepRuleRequest) (*model.SweepRuleDefinition, error) {
 	timeout := timer.After(ctx, ss.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -86,24 +86,24 @@ func (ss *SweepService) CreateSweepRule(ctx context.Context, req CreateSweepRule
 }
 
 // ListActiveRules returns all active sweep rules for an account.
-func (ss *SweepService) ListActiveRules(ctx context.Context, accountID model.ID) ([]*model.SweepRuleDefinition, error) {
+func (ss *sweepService) ListActiveRules(ctx context.Context, accountID model.ID) ([]*model.SweepRuleDefinition, error) {
 	return ss.svc.store.ActiveSweepRules(ctx, accountID)
 }
 
 // ExecuteSweepRequest carries data for executing a single sweep rule.
 type ExecuteSweepRequest struct {
-	Rule          *model.SweepRuleDefinition
-	BusinessDay   time.Time
-	TriggerType   model.SweepTrigger
-	TriggerCtx    map[string]any
-	PrincipalID   model.ID
-	CorrelationID model.ID
+	Rule          *model.SweepRuleDefinition // the rule definition version to execute
+	BusinessDay   time.Time                  // business day for which the sweep is being run
+	TriggerType   model.SweepTrigger         // how the sweep was triggered (EOD, MANUAL, etc.)
+	TriggerCtx    map[string]any             // contextual metadata recorded on the execution (optional)
+	PrincipalID   model.ID                   // operator or system identity performing the action
+	CorrelationID model.ID                   // trace ID linking this request to an originating event
 }
 
 // ExecuteSweep executes a single sweep rule, calculating the amount and posting
 // the ledger entries. The sweep amount is clamped by the rule's min/max limits.
 // Cross-currency sweeps use the FXService; same-currency sweeps use PostTransfer.
-func (ss *SweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepRequest) (*model.SweepExecution, error) {
+func (ss *sweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepRequest) (*model.SweepExecution, error) {
 	timeout := timer.After(ctx, ss.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -266,13 +266,13 @@ func (ss *SweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepReques
 }
 
 // ListExecutions returns sweep execution history for an account.
-func (ss *SweepService) ListExecutions(ctx context.Context, accountID model.ID) ([]*model.SweepExecution, error) {
+func (ss *sweepService) ListExecutions(ctx context.Context, accountID model.ID) ([]*model.SweepExecution, error) {
 	return ss.svc.store.SweepExecutionsForAccount(ctx, accountID)
 }
 
 // calculateSweepAmount determines how much to sweep based on the rule's AmountType.
 // Returns (amount, skipReason) — if amount is 0, the sweep is skipped.
-func (ss *SweepService) calculateSweepAmount(rule *model.SweepRuleDefinition, srcBal *model.BucketBalance) (int64, string) {
+func (ss *sweepService) calculateSweepAmount(rule *model.SweepRuleDefinition, srcBal *model.BucketBalance) (int64, string) {
 	available := srcBal.AvailableBalance
 	if available <= 0 {
 		return 0, "no available balance to sweep"

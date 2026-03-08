@@ -11,34 +11,33 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// IdentityService manages identity reference data: creation, name changes,
-// address management, and risk classification.
-type IdentityService struct {
+// identityService is the default implementation of IdentityService.
+type identityService struct {
 	svc *Services
 }
 
 // CreateIdentityRequest carries the data needed to create a new identity.
 type CreateIdentityRequest struct {
-	IdentityType    model.IdentityType
-	LegalName       string
-	DisplayName     string
-	ContactEmail    string
-	ContactPhone    string
-	PrincipalID     model.ID
-	CorrelationID   model.ID
-	// Initial risk classification (defaults to LOW if zero).
+	IdentityType    model.IdentityType       // INDIVIDUAL, CORPORATE, or SOLE_TRADER
+	LegalName       string                   // full legal name as it appears on official documents
+	DisplayName     string                   // preferred short name for UI display (optional)
+	ContactEmail    string                   // primary contact email address (optional)
+	ContactPhone    string                   // primary contact phone number, E.164 format (optional)
+	PrincipalID     model.ID                 // operator or system identity performing the action
+	CorrelationID   model.ID                 // trace ID linking this request to an originating event
+	// RiskClassification is the initial AML risk rating; defaults to LOW if zero.
 	RiskClassification model.RiskClassification
 }
 
 // CreateIdentityResult is returned after successful identity creation.
 type CreateIdentityResult struct {
-	Identity *model.Identity
-	Version  *model.IdentityVersion
-	Event    model.DomainEvent
+	Identity *model.Identity        // newly created immutable identity core record
+	Version  *model.IdentityVersion // genesis version carrying the initial legal name and contact details
+	Event    model.DomainEvent      // IdentityCreated domain event emitted by the operation
 }
 
 // Create creates a new identity with its first version and initial risk classification.
-func (is *IdentityService) Create(ctx context.Context, req CreateIdentityRequest) (*CreateIdentityResult, error) {
+func (is *identityService) Create(ctx context.Context, req CreateIdentityRequest) (*CreateIdentityResult, error) {
 	timeout := timer.After(ctx, is.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -140,17 +139,17 @@ func (is *IdentityService) Create(ctx context.Context, req CreateIdentityRequest
 
 // UpdateLegalNameRequest carries data for a legal name change.
 type UpdateLegalNameRequest struct {
-	IdentityID    model.ID
-	NewLegalName  string
-	VtFrom        time.Time // when the name change was effective in the real world
-	RecordReason  string
-	PrincipalID   model.ID
-	CorrelationID model.ID
+	IdentityID    model.ID  // identity whose legal name is being updated
+	NewLegalName  string    // replacement legal name as it appears on official documents
+	VtFrom        time.Time // when the name change was effective in the real world; defaults to now
+	RecordReason  string    // audit note explaining the reason for the change
+	PrincipalID   model.ID  // operator or system identity performing the action
+	CorrelationID model.ID  // trace ID linking this request to an originating event
 }
 
 // UpdateLegalName changes an identity's legal name, closing the previous version.
 // Triggers a KYC review event per spec §5.2.
-func (is *IdentityService) UpdateLegalName(ctx context.Context, req UpdateLegalNameRequest) (*model.IdentityVersion, error) {
+func (is *identityService) UpdateLegalName(ctx context.Context, req UpdateLegalNameRequest) (*model.IdentityVersion, error) {
 	timeout := timer.After(ctx, is.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -225,26 +224,26 @@ func (is *IdentityService) UpdateLegalName(ctx context.Context, req UpdateLegalN
 
 // AddAddressRequest carries data for adding a new address to an identity.
 type AddAddressRequest struct {
-	IdentityID    model.ID
-	AddressType   model.AddressType
-	Line1         string
-	Line2         string
-	Line3         string
-	City          string
-	Region        string
-	PostalCode    string
-	Country       string // ISO-3166-1 Alpha-2
-	SubRegion     string // ISO-3166-2 sub-region code (optional)
-	Role          model.AddressRole
-	IsVerified    bool
-	PrincipalID   model.ID
-	CorrelationID model.ID
-	RecordReason  string
+	IdentityID    model.ID          // identity to which the address is being added
+	AddressType   model.AddressType // residential, registered office, correspondence, etc.
+	Line1         string            // first line of the street address
+	Line2         string            // second line (optional)
+	Line3         string            // third line (optional)
+	City          string            // city or town
+	Region        string            // state, county, or province (optional)
+	PostalCode    string            // postal or ZIP code (optional)
+	Country       string            // ISO-3166-1 Alpha-2 country code
+	SubRegion     string            // ISO-3166-2 sub-region code (optional; used for devolved jurisdictions)
+	Role          model.AddressRole // SECONDARY only; use PromotePrimaryAddress to set PRIMARY
+	IsVerified    bool              // true if the address has been verified (e.g. via document check)
+	PrincipalID   model.ID          // operator or system identity performing the action
+	CorrelationID model.ID          // trace ID linking this request to an originating event
+	RecordReason  string            // audit note explaining why the address is being added
 }
 
 // AddAddress adds a new address to an identity. Secondary addresses trigger a
 // KYC initiation for the new jurisdiction (per spec §5.3).
-func (is *IdentityService) AddAddress(ctx context.Context, req AddAddressRequest) (*model.Address, *model.IdentityAddress, error) {
+func (is *identityService) AddAddress(ctx context.Context, req AddAddressRequest) (*model.Address, *model.IdentityAddress, error) {
 	timeout := timer.After(ctx, is.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -326,17 +325,17 @@ func (is *IdentityService) AddAddress(ctx context.Context, req AddAddressRequest
 
 // PromotePrimaryAddressRequest carries data for promoting a secondary address to primary.
 type PromotePrimaryAddressRequest struct {
-	IdentityID    model.ID
-	AddressID     model.ID // must be an existing SECONDARY address
-	PrincipalID   model.ID
-	CorrelationID model.ID
-	RecordReason  string
+	IdentityID    model.ID // identity whose primary address is being changed
+	AddressID     model.ID // must be an existing SECONDARY address on the identity
+	PrincipalID   model.ID // operator or system identity performing the action
+	CorrelationID model.ID // trace ID linking this request to an originating event
+	RecordReason  string   // audit note explaining the reason for the promotion
 }
 
 // PromotePrimaryAddress promotes a secondary address to primary.
 // Validates per spec §5.4: the address must already exist as a verified secondary
 // and a KYC record must have been initiated for its jurisdiction.
-func (is *IdentityService) PromotePrimaryAddress(ctx context.Context, req PromotePrimaryAddressRequest) error {
+func (is *identityService) PromotePrimaryAddress(ctx context.Context, req PromotePrimaryAddressRequest) error {
 	timeout := timer.After(ctx, is.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -408,22 +407,22 @@ func (is *IdentityService) PromotePrimaryAddress(ctx context.Context, req Promot
 }
 
 // GetIdentity returns an identity core record.
-func (is *IdentityService) GetIdentity(ctx context.Context, id model.ID) (*model.Identity, error) {
+func (is *identityService) GetIdentity(ctx context.Context, id model.ID) (*model.Identity, error) {
 	return is.svc.store.GetIdentity(ctx, id)
 }
 
 // CurrentVersion returns the current identity version.
-func (is *IdentityService) CurrentVersion(ctx context.Context, id model.ID) (*model.IdentityVersion, error) {
+func (is *identityService) CurrentVersion(ctx context.Context, id model.ID) (*model.IdentityVersion, error) {
 	return is.svc.store.CurrentIdentityVersion(ctx, id)
 }
 
 // CurrentRisk returns the current risk classification for an identity.
-func (is *IdentityService) CurrentRisk(ctx context.Context, id model.ID) (*model.IdentityRiskVersion, error) {
+func (is *identityService) CurrentRisk(ctx context.Context, id model.ID) (*model.IdentityRiskVersion, error) {
 	return is.svc.store.CurrentIdentityRiskVersion(ctx, id)
 }
 
 // VerifyChain verifies the chain hash of an identity version record.
-func (is *IdentityService) VerifyChain(ctx context.Context, version *model.IdentityVersion) (bool, error) {
+func (is *identityService) VerifyChain(ctx context.Context, version *model.IdentityVersion) (bool, error) {
 	// Fetch the version immediately preceding this one (genesis has none).
 	priorToken := ""
 	prior, err := is.svc.store.PriorIdentityVersion(ctx, version.IdentityID, version.StFrom)

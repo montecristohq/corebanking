@@ -27,11 +27,11 @@
 //
 // # Usage
 //
-//	bank, err := corebanking.Open(":memory:")
+//	b, err := corebanking.Open(":memory:")
 //	if err != nil { ... }
-//	defer bank.Close()
+//	defer b.Close()
 //
-//	result, err := bank.Identity.Create(ctx, service.CreateIdentityRequest{...})
+//	result, err := b.Identity().Create(ctx, service.CreateIdentityRequest{...})
 package corebanking
 
 import (
@@ -42,30 +42,70 @@ import (
 	"gitlab.com/possumco/corebanking/store/sqlstore"
 )
 
-// Bank is the top-level handle for the core banking system. It holds all
-// domain services and the shared infrastructure (store, chain manager).
-// All services are safe for concurrent use.
-type Bank struct {
+// Bank is the top-level interface for the core banking system. It exposes all
+// domain services and is safe for concurrent use by multiple goroutines.
+type Bank interface {
+	// Identity returns the IdentityService for managing customer identity
+	// records, legal name changes, addresses, and risk classifications.
+	Identity() service.IdentityService
+
+	// Account returns the AccountService for managing account lifecycle:
+	// opening, status transitions, standing orders, and usability state.
+	Account() service.AccountService
+
+	// Bucket returns the BucketService for managing sub-account buckets:
+	// creation, configuration versioning, and closure with residual sweeps.
+	Bucket() service.BucketService
+
+	// Ledger returns the LedgerService for double-entry bookkeeping: posting
+	// transfers, external credits, FX transfers, and entry reversals.
+	Ledger() service.LedgerService
+
+	// KYC returns the KYCService for managing Know Your Customer review
+	// lifecycle, individual check recording, and account usability derivation.
+	KYC() service.KYCService
+
+	// FX returns the FXService for publishing exchange rates, creating FX
+	// conversion requests, and executing cross-currency transfers.
+	FX() service.FXService
+
+	// Sweep returns the SweepService for defining and executing automated
+	// fund-movement rules between buckets.
+	Sweep() service.SweepService
+
+	// EoD returns the EoDService for End-of-Day processing: producing balance
+	// snapshots and executing EOD-triggered sweep rules.
+	EoD() service.EoDService
+
+	// Close releases the underlying database connection and all associated
+	// resources. Calling any service method after Close has undefined behaviour.
+	Close() error
+}
+
+// bank is the concrete implementation of Bank.
+type bank struct {
 	store *sqlstore.Store
 	svc   *service.Services
-
-	// Domain services — use these to perform business operations.
-	Identity *service.IdentityService
-	Account  *service.AccountService
-	Bucket   *service.BucketService
-	Ledger   *service.LedgerService
-	KYC      *service.KYCService
-	FX       *service.FXService
-	Sweep    *service.SweepService
-	EoD      *service.EoDService
 }
+
+func (b *bank) Identity() service.IdentityService { return b.svc.Identity }
+func (b *bank) Account() service.AccountService   { return b.svc.Account }
+func (b *bank) Bucket() service.BucketService     { return b.svc.Bucket }
+func (b *bank) Ledger() service.LedgerService     { return b.svc.Ledger }
+func (b *bank) KYC() service.KYCService           { return b.svc.KYC }
+func (b *bank) FX() service.FXService             { return b.svc.FX }
+func (b *bank) Sweep() service.SweepService       { return b.svc.Sweep }
+func (b *bank) EoD() service.EoDService           { return b.svc.EoD }
+
+// Close releases the underlying database connection.
+func (b *bank) Close() error { return b.store.Close() }
 
 // Open opens (or creates) a SQLite-backed bank at the given data source name.
 // For an in-memory database use ":memory:". A fresh ECDSA key pair is
 // generated for chain-hash signing; the key is not persisted — if you need
 // to verify historical chain tokens across restarts, supply the key via
 // OpenWithKey.
-func Open(dsn string, optFns ...func(*service.Options)) (*Bank, error) {
+func Open(dsn string, optFns ...func(*service.Options)) (Bank, error) {
 	mgr, err := chain.NewManager("corebanking")
 	if err != nil {
 		return nil, err
@@ -76,33 +116,17 @@ func Open(dsn string, optFns ...func(*service.Options)) (*Bank, error) {
 // OpenWithKey opens a bank and uses the provided chain.Manager (and its key
 // pair) for signing. Use this when you need chain token verification to survive
 // process restarts.
-func OpenWithKey(dsn string, mgr *chain.Manager, optFns ...func(*service.Options)) (*Bank, error) {
+func OpenWithKey(dsn string, mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
 	return openWithChain(dsn, mgr, optFns...)
 }
 
-func openWithChain(dsn string, mgr *chain.Manager, optFns ...func(*service.Options)) (*Bank, error) {
+func openWithChain(dsn string, mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
 	st, err := sqlstore.Open(dsn)
 	if err != nil {
 		return nil, err
 	}
 	svc := service.New(st, mgr, optFns...)
-	return &Bank{
-		store:    st,
-		svc:      svc,
-		Identity: svc.Identity,
-		Account:  svc.Account,
-		Bucket:   svc.Bucket,
-		Ledger:   svc.Ledger,
-		KYC:      svc.KYC,
-		FX:       svc.FX,
-		Sweep:    svc.Sweep,
-		EoD:      svc.EoD,
-	}, nil
-}
-
-// Close releases the underlying database connection.
-func (b *Bank) Close() error {
-	return b.store.Close()
+	return &bank{store: st, svc: svc}, nil
 }
 
 // WithEventSink returns an Options function that sets the event sink.
@@ -122,4 +146,4 @@ func WithMaxBuckets(n int) func(*service.Options) {
 }
 
 // ensure io is used for the Closer pattern
-var _ io.Closer = (*Bank)(nil)
+var _ io.Closer = (*bank)(nil)

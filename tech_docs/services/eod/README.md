@@ -1,6 +1,8 @@
 # EoDService
 
-Package: `service` — `service/eod.go`
+`EoDService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `eodService` struct in `service/eod.go`.
+
+Accessed via `bank.EoD()`. To inject a custom implementation pass `service.WithEoDService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Implements End-of-Day (EoD) processing for the core banking system. Processes one account per call, producing balance snapshots for every active bucket and executing EOD-triggered sweeps.
 
@@ -22,6 +24,7 @@ EoD processing is:
 |---|---|---|
 | `EoDTimeout` | 30 s | Maximum time for a full EoD run |
 | `TxTimeout` | 10 s | Per-bucket transaction timeout |
+| `WithEoDService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

@@ -10,26 +10,26 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// KYCService manages KYC review lifecycle and usability state derivation.
-type KYCService struct {
+// kycService is the default implementation of KYCService.
+type kycService struct {
 	svc *Services
 }
 
 // InitiateKYCReviewRequest carries the data needed to start a KYC review.
 type InitiateKYCReviewRequest struct {
-	IdentityID       model.ID
-	JurisdictionCode string
-	RuleSetID        model.ID
-	ReviewType       model.KYCReviewType
-	ReviewMethod     model.ReviewMethod
-	TriggerEventID   model.ID // optional
-	Notes            string
-	PrincipalID      model.ID
-	CorrelationID    model.ID
+	IdentityID       model.ID            // identity being reviewed
+	JurisdictionCode string              // jurisdiction for which KYC is being conducted (e.g. "GB", "GB:SCT")
+	RuleSetID        model.ID            // FK → KYCJurisdictionRuleSet version in force at review initiation
+	ReviewType       model.KYCReviewType // INITIAL, PERIODIC, TRIGGERED, etc.
+	ReviewMethod     model.ReviewMethod  // AUTOMATED, MANUAL, or HYBRID
+	TriggerEventID   model.ID            // FK → KYCTriggerEvent that caused this review (optional)
+	Notes            string              // free-text reviewer notes (optional)
+	PrincipalID      model.ID            // operator or system identity performing the action
+	CorrelationID    model.ID            // trace ID linking this request to an originating event
 }
 
 // InitiateReview creates a new KYC review record with IN_PROGRESS outcome.
-func (ks *KYCService) InitiateReview(ctx context.Context, req InitiateKYCReviewRequest) (*model.KYCRecord, error) {
+func (ks *kycService) InitiateReview(ctx context.Context, req InitiateKYCReviewRequest) (*model.KYCRecord, error) {
 	timeout := timer.After(ctx, ks.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -74,24 +74,24 @@ func (ks *KYCService) InitiateReview(ctx context.Context, req InitiateKYCReviewR
 
 // CompleteKYCReviewRequest carries data to complete a KYC review.
 type CompleteKYCReviewRequest struct {
-	KYCRecordID        model.ID
-	IdentityID         model.ID
-	JurisdictionCode   string
-	Outcome            model.KYCOutcome
-	OutcomeReason      string
-	VerificationLevel  string
-	ReviewerID         string
-	NextReviewDue      *time.Time
-	PrincipalID        model.ID
-	CorrelationID      model.ID
-	// If true, re-evaluates account usability based on new KYC outcome.
+	KYCRecordID       model.ID         // FK → KYCRecord being completed
+	IdentityID        model.ID         // identity whose review is being completed
+	JurisdictionCode  string           // jurisdiction of the review (for event payload)
+	Outcome           model.KYCOutcome // terminal outcome of the review (PASSED, FAILED, etc.)
+	OutcomeReason     string           // human-readable explanation of the outcome (optional)
+	VerificationLevel string           // level of verification achieved (e.g. "STANDARD", "ENHANCED")
+	ReviewerID        string           // identifier of the human or automated reviewer
+	NextReviewDue     *time.Time       // scheduled date for the next periodic review; nil if not applicable
+	PrincipalID       model.ID         // operator or system identity performing the action
+	CorrelationID     model.ID         // trace ID linking this request to an originating event
+	// RecomputeUsability re-evaluates account usability based on the new KYC outcome when true.
 	RecomputeUsability bool
-	AccountID          model.ID // required if RecomputeUsability is true
+	AccountID          model.ID // required when RecomputeUsability is true
 }
 
 // CompleteReview records the outcome of a KYC review and optionally
 // re-evaluates account usability.
-func (ks *KYCService) CompleteReview(ctx context.Context, req CompleteKYCReviewRequest) error {
+func (ks *kycService) CompleteReview(ctx context.Context, req CompleteKYCReviewRequest) error {
 	timeout := timer.After(ctx, ks.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -128,18 +128,18 @@ func (ks *KYCService) CompleteReview(ctx context.Context, req CompleteKYCReviewR
 
 // RecordKYCCheckRequest carries data for a single check within a review.
 type RecordKYCCheckRequest struct {
-	KYCRecordID       model.ID
-	RequirementID     model.ID
-	CheckType         model.RequirementType
-	Provider          string
-	ProviderReference string
-	Outcome           model.CheckOutcome
-	OutcomeDetail     string
-	PerformedAt       *time.Time
+	KYCRecordID       model.ID              // FK → KYCRecord this check belongs to
+	RequirementID     model.ID              // FK → KYCRequirement being satisfied
+	CheckType         model.RequirementType // type of check performed (IDENTITY_DOCUMENT, BIOMETRIC, etc.)
+	Provider          string                // name of the third-party check provider (optional)
+	ProviderReference string                // provider's transaction or reference ID (optional)
+	Outcome           model.CheckOutcome    // result of the check (PASS, FAIL, REFER, INCONCLUSIVE)
+	OutcomeDetail     string                // additional detail or failure reason from the provider (optional)
+	PerformedAt       *time.Time            // when the check was performed; defaults to now if nil
 }
 
 // RecordCheck inserts an immutable KYC check record.
-func (ks *KYCService) RecordCheck(ctx context.Context, req RecordKYCCheckRequest) (*model.KYCCheck, error) {
+func (ks *kycService) RecordCheck(ctx context.Context, req RecordKYCCheckRequest) (*model.KYCCheck, error) {
 	timeout := timer.After(ctx, ks.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -167,13 +167,13 @@ func (ks *KYCService) RecordCheck(ctx context.Context, req RecordKYCCheckRequest
 }
 
 // LatestRecord returns the most recent KYC record for an identity/jurisdiction.
-func (ks *KYCService) LatestRecord(ctx context.Context, identityID, jurisdictionCode string) (*model.KYCRecord, error) {
+func (ks *kycService) LatestRecord(ctx context.Context, identityID, jurisdictionCode string) (*model.KYCRecord, error) {
 	return ks.svc.store.LatestKYCRecord(ctx, identityID, jurisdictionCode)
 }
 
 // CurrentStatus computes the overall KYC status for an identity across all
 // active jurisdictions (current address links).
-func (ks *KYCService) CurrentStatus(ctx context.Context, identityID model.ID) (*model.IdentityKYCStatus, error) {
+func (ks *kycService) CurrentStatus(ctx context.Context, identityID model.ID) (*model.IdentityKYCStatus, error) {
 	links, err := ks.svc.store.CurrentAddresses(ctx, identityID)
 	if err != nil {
 		return nil, fmt.Errorf("get addresses: %w", err)
@@ -222,7 +222,7 @@ func (ks *KYCService) CurrentStatus(ctx context.Context, identityID model.ID) (*
 
 // recomputeUsability derives and persists the new usability level for an account
 // based on current KYC outcomes across all active jurisdictions.
-func (ks *KYCService) recomputeUsability(ctx context.Context, accountID, identityID model.ID, principalID model.ID, now time.Time) error {
+func (ks *kycService) recomputeUsability(ctx context.Context, accountID, identityID model.ID, principalID model.ID, now time.Time) error {
 	kycStatus, err := ks.CurrentStatus(ctx, identityID)
 	if err != nil {
 		return err

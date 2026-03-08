@@ -29,7 +29,7 @@ func main() {
 
 	// ─── Setup: identity + account ────────────────────────────────────────
 
-	idResult, err := bank.Identity.Create(ctx, service.CreateIdentityRequest{
+	idResult, err := bank.Identity().Create(ctx, service.CreateIdentityRequest{
 		IdentityType:  model.IdentityTypeNaturalPerson,
 		LegalName:     "Robert Chen",
 		PrincipalID:   principal,
@@ -39,7 +39,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	acctResult, err := bank.Account.Open(ctx, service.OpenAccountRequest{
+	acctResult, err := bank.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityID: idResult.Identity.IdentityID,
 		AccountName:     "Robert Chen Savings",
 		ProductCode:     "SAVINGS_PLATFORM",
@@ -53,14 +53,14 @@ func main() {
 	accountID := acctResult.Account.AccountID
 	defaultBucketID := acctResult.DefaultBucket.BucketID
 
-	if err := bank.Account.ActivateAccount(ctx, accountID, principal, correlation); err != nil {
+	if err := bank.Account().ActivateAccount(ctx, accountID, principal, correlation); err != nil {
 		log.Fatal(err)
 	}
 
 	gbp, _ := finance.Get("GBP")
 
 	// Fund the default bucket.
-	_, err = bank.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+	_, err = bank.Ledger().PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
 		BucketID:    defaultBucketID,
 		Amount:      finance.New(100_000_00, gbp), // £100,000.00
@@ -74,7 +74,7 @@ func main() {
 	// ─── 1. Notice account (90-day notice period) ─────────────────────────
 
 	noticeDays := 90
-	noticeBucket, _, err := bank.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+	noticeBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
 		Currency:   "GBP",
 		BucketName: "90-Day Notice Account",
@@ -93,7 +93,7 @@ func main() {
 	fmt.Printf("Notice account created: %s\n", noticeBucket.BucketID[:8])
 
 	// Transfer to notice account.
-	_, err = bank.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+	_, err = bank.Ledger().PostTransfer(ctx, service.PostTransferRequest{
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    noticeBucket.BucketID,
@@ -111,7 +111,7 @@ func main() {
 	// ─── 2. Fixed-term deposit (12 months) ────────────────────────────────
 
 	maturityDate := time.Now().UTC().AddDate(1, 0, 0)
-	fixedTermBucket, _, err := bank.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+	fixedTermBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
 		Currency:   "GBP",
 		BucketName: "12-Month Fixed Term",
@@ -130,7 +130,7 @@ func main() {
 	fmt.Printf("Fixed-term bucket created: %s (matures: %s)\n",
 		fixedTermBucket.BucketID[:8], maturityDate.Format("2006-01-02"))
 
-	_, err = bank.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+	_, err = bank.Ledger().PostTransfer(ctx, service.PostTransferRequest{
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    fixedTermBucket.BucketID,
@@ -150,7 +150,7 @@ func main() {
 	trigger := model.SweepTriggerEOD
 	amountType := model.SweepAmountExcessAbove
 	threshold := int64(5_000_00) // keep £5,000 in current
-	_, err = bank.Sweep.CreateSweepRule(ctx, service.CreateSweepRuleRequest{
+	_, err = bank.Sweep().CreateSweepRule(ctx, service.CreateSweepRuleRequest{
 		AccountID:            accountID,
 		RuleName:             "Sweep excess to notice account",
 		RuleType:             model.SweepExplicit,
@@ -172,7 +172,7 @@ func main() {
 
 	// ─── 4. FX bucket (USD savings) ───────────────────────────────────────
 
-	fxBucket, _, err := bank.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+	fxBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
 		Currency:   "USD",
 		BucketName: "USD Savings",
@@ -188,7 +188,7 @@ func main() {
 
 	// Publish a GBP/USD rate.
 	now := time.Now().UTC()
-	_, err = bank.FX.PublishRate(ctx, service.PublishRateRequest{
+	_, err = bank.FX().PublishRate(ctx, service.PublishRateRequest{
 		BaseCurrency:  "GBP",
 		QuoteCurrency: "USD",
 		MidRate:       1.2650,
@@ -205,7 +205,7 @@ func main() {
 	fmt.Printf("GBP/USD rate published: 1.2650\n")
 
 	// Create and execute a GBP→USD FX conversion.
-	conv, err := bank.FX.CreateConversion(ctx, service.CreateConversionRequest{
+	conv, err := bank.FX().CreateConversion(ctx, service.CreateConversionRequest{
 		AccountID:             accountID,
 		TriggeringInstruction: model.NewID(),
 		InstructionType:       model.FXInstrInterBucket,
@@ -221,7 +221,7 @@ func main() {
 		log.Fatal("create conversion:", err)
 	}
 
-	executed, err := bank.FX.ExecuteConversion(ctx, service.ExecuteConversionRequest{
+	executed, err := bank.FX().ExecuteConversion(ctx, service.ExecuteConversionRequest{
 		RequestID:     conv.RequestID,
 		PrincipalID:   principal,
 		CorrelationID: correlation,
@@ -240,7 +240,7 @@ func main() {
 	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
 	cutOff := businessDay.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 
-	eodResult, err := bank.EoD.RunEoD(ctx, service.RunEoDRequest{
+	eodResult, err := bank.EoD().RunEoD(ctx, service.RunEoDRequest{
 		AccountID:     accountID,
 		BusinessDay:   businessDay,
 		CutOffUTC:     cutOff,
@@ -255,11 +255,11 @@ func main() {
 
 	// Print final balances.
 	fmt.Println("\nFinal balances:")
-	buckets, _ := bank.Bucket.ListBuckets(ctx, accountID)
+	buckets, _ := bank.Bucket().ListBuckets(ctx, accountID)
 	for _, b := range buckets {
-		bal, _ := bank.Ledger.GetBalance(ctx, b.BucketID)
+		bal, _ := bank.Ledger().GetBalance(ctx, b.BucketID)
 		name := "Default"
-		if ver, err := bank.Bucket.CurrentVersion(ctx, b.BucketID); err == nil {
+		if ver, err := bank.Bucket().CurrentVersion(ctx, b.BucketID); err == nil {
 			name = ver.BucketName
 		}
 		fmt.Printf("  %-30s %s %12.2f\n", name, b.Currency,

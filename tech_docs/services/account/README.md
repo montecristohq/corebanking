@@ -1,6 +1,8 @@
 # AccountService
 
-Package: `service` — `service/account.go`
+`AccountService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `accountService` struct in `service/account.go`.
+
+Accessed via `bank.Account()`. To inject a custom implementation pass `service.WithAccountService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages account lifecycle: opening, status transitions (PENDING → ACTIVE), and usability state tracking.
 
@@ -20,6 +22,7 @@ Every mutable attribute is stored in a bi-temporal `account_version` record. The
 |---|---|---|
 | `TxTimeout` | 10 s | Per-operation timeout |
 | `MaxBucketsPerAccount` | 20 | Enforced by `BucketService.CreateBucket` |
+| `WithAccountService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

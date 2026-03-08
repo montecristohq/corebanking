@@ -11,28 +11,27 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// BucketService manages bucket lifecycle: creation, configuration changes,
-// and closure with residual-balance sweeps.
-type BucketService struct {
+// bucketService is the default implementation of BucketService.
+type bucketService struct {
 	svc *Services
 }
 
 // CreateBucketRequest carries the data needed to create a new non-default bucket.
 type CreateBucketRequest struct {
-	AccountID     model.ID
-	Currency      string              // ISO-4217; immutable after creation
-	BucketName    string
-	TypeTraits    []model.BucketTypeTrait
-	RuleSet       *model.BucketRuleSet // if nil, a minimal rule set is created
-	DisplayOrder  int
-	PrincipalID   model.ID
-	CorrelationID model.ID
-	RecordReason  string
+	AccountID     model.ID                // account to which the bucket belongs
+	Currency      string                  // ISO-4217 currency code; immutable after creation
+	BucketName    string                  // human-readable name for the bucket
+	TypeTraits    []model.BucketTypeTrait // behavioural traits (e.g. SAVINGS, FIXED_TERM); must be compatible
+	RuleSet       *model.BucketRuleSet    // operational rule set; a minimal default is created if nil
+	DisplayOrder  int                     // ordering hint for UI display (lower = higher in list)
+	PrincipalID   model.ID                // operator or system identity performing the action
+	CorrelationID model.ID                // trace ID linking this request to an originating event
+	RecordReason  string                  // audit note explaining the reason for creating the bucket
 }
 
 // CreateBucket creates a new non-default bucket on an account.
 // Validates trait compatibility and enforces the maximum buckets limit.
-func (bs *BucketService) CreateBucket(ctx context.Context, req CreateBucketRequest) (*model.BucketDefinition, *model.BucketVersion, error) {
+func (bs *bucketService) CreateBucket(ctx context.Context, req CreateBucketRequest) (*model.BucketDefinition, *model.BucketVersion, error) {
 	timeout := timer.After(ctx, bs.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -161,17 +160,17 @@ func (bs *BucketService) CreateBucket(ctx context.Context, req CreateBucketReque
 
 // CloseBucketRequest carries data for closing a non-default bucket.
 type CloseBucketRequest struct {
-	BucketID      model.ID
-	TargetBucketID model.ID // destination for residual balance; "" = Default Bucket
-	PrincipalID   model.ID
-	CorrelationID model.ID
-	RecordReason  string
+	BucketID       model.ID // bucket to close; must not be the account's Default Bucket
+	TargetBucketID model.ID // destination for the residual balance sweep; "" = Default Bucket
+	PrincipalID    model.ID // operator or system identity performing the action
+	CorrelationID  model.ID // trace ID linking this request to an originating event
+	RecordReason   string   // audit note explaining the reason for closing the bucket
 }
 
 // CloseBucket closes a non-default bucket. The residual balance is swept to
 // the target bucket (or the account's Default Bucket if not specified).
 // Same-currency sweeps are posted directly; cross-currency sweeps require FX.
-func (bs *BucketService) CloseBucket(ctx context.Context, req CloseBucketRequest) error {
+func (bs *bucketService) CloseBucket(ctx context.Context, req CloseBucketRequest) error {
 	timeout := timer.After(ctx, bs.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -316,22 +315,22 @@ func (bs *BucketService) CloseBucket(ctx context.Context, req CloseBucketRequest
 }
 
 // GetBalance returns the current balance for a bucket.
-func (bs *BucketService) GetBalance(ctx context.Context, bucketID model.ID) (*model.BucketBalance, error) {
+func (bs *bucketService) GetBalance(ctx context.Context, bucketID model.ID) (*model.BucketBalance, error) {
 	return bs.svc.store.CurrentBucketBalance(ctx, bucketID)
 }
 
 // GetDefinition returns a bucket definition.
-func (bs *BucketService) GetDefinition(ctx context.Context, bucketID model.ID) (*model.BucketDefinition, error) {
+func (bs *bucketService) GetDefinition(ctx context.Context, bucketID model.ID) (*model.BucketDefinition, error) {
 	return bs.svc.store.GetBucketDefinition(ctx, bucketID)
 }
 
 // CurrentVersion returns the current bucket version.
-func (bs *BucketService) CurrentVersion(ctx context.Context, bucketID model.ID) (*model.BucketVersion, error) {
+func (bs *bucketService) CurrentVersion(ctx context.Context, bucketID model.ID) (*model.BucketVersion, error) {
 	return bs.svc.store.CurrentBucketVersion(ctx, bucketID)
 }
 
 // ListBuckets returns all bucket definitions for an account.
-func (bs *BucketService) ListBuckets(ctx context.Context, accountID model.ID) ([]*model.BucketDefinition, error) {
+func (bs *bucketService) ListBuckets(ctx context.Context, accountID model.ID) ([]*model.BucketDefinition, error) {
 	return bs.svc.store.AccountBuckets(ctx, accountID)
 }
 

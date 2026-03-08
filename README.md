@@ -1,10 +1,12 @@
 # corebanking
 
+[![GoDoc](https://godoc.org/gitlab.com/possumco/corebanking?status.svg)](https://godoc.org/gitlab.com/possumco/corebanking)
+
 A Go implementation of a core banking platform.
 
 The implementation provides the domain services, persistence layer, and tamper-evident audit infrastructure needed to model retail savings and current accounts in accordance with the [Core Banking Account Specification](docs/core_banking_spec.md) (v1.2.0).
 
-Specifically it provides the management features for creating and operating accounts which comprise multiple buckets, in which each bucket can have specific traits (e.g. savings accounts, credit accounts etc.), sometimes referred to as pots of jars.
+Specifically it provides the management features for creating and operating accounts which comprise multiple buckets (and containing at least one, the *default bucket*), in which each bucket can have specific traits (e.g. savings accounts, credit accounts etc.), sometimes referred to as pots of jars.  The default bucket is used to provide external interactions (receive/pay money etc.) and any additional buckets are internal only.
 
 ## Overview
 
@@ -24,6 +26,8 @@ store/
 model/          — domain types (bi-temporal, value types, enums)
 chain/          — ECDSA chain-hash integrity manager
 ```
+
+Services are exposed as `interface` types with default in-process implementations.  This permits engineers to create their own wrapper implementations (e.g. to create microservices) if desired.
 
 ### Data schema
 

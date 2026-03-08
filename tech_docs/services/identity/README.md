@@ -1,6 +1,8 @@
 # IdentityService
 
-Package: `service` — `service/identity.go`
+`IdentityService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `identityService` struct in `service/identity.go`.
+
+Accessed via `bank.Identity()`. To inject a custom implementation pass `service.WithIdentityService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages identity reference data: creation, legal name changes, address management, risk classification, and ECDSA chain token verification.
 
@@ -14,7 +16,10 @@ An **Identity** represents a natural person or legal entity in the system. Every
 
 ## Configuration
 
-No service-specific options. Inherits `TxTimeout` from `service.Options` (default 10 s).
+| Option | Default | Description |
+|---|---|---|
+| `TxTimeout` | 10 s | Per-operation timeout |
+| `WithIdentityService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

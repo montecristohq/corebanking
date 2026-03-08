@@ -1,6 +1,8 @@
 # FXService
 
-Package: `service` — `service/fx.go`
+`FXService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `fxService` struct in `service/fx.go`.
+
+Accessed via `bank.FX()`. To inject a custom implementation pass `service.WithFXService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages FX rate publication and the full lifecycle of FX conversion requests: creation, rate resolution, atomic execution, and status tracking.
 
@@ -18,6 +20,15 @@ ExecuteConversion → (rate lookup) → (PostFXTransfer) → EXECUTED
 Cancellation and failure states (`CANCELLED`, `FAILED`) are terminal.
 
 `ExecuteConversion` is **idempotent**: calling it again on an already-`EXECUTED` conversion returns the existing record without re-posting entries.
+
+---
+
+## Configuration
+
+| Option | Default | Description |
+|---|---|---|
+| `TxTimeout` | 10 s | Per-operation timeout |
+| `WithFXService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

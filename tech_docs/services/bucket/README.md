@@ -1,6 +1,8 @@
 # BucketService
 
-Package: `service` — `service/bucket.go`
+`BucketService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `bucketService` struct in `service/bucket.go`.
+
+Accessed via `bank.Bucket()`. To inject a custom implementation pass `service.WithBucketService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages bucket lifecycle: creation, configuration versioning, closure with residual-balance sweeps.
 
@@ -20,6 +22,7 @@ Buckets are typed via **TypeTraits** (e.g., `SAVINGS`, `NOTICE_PERIOD`, `FIXED_T
 |---|---|---|
 | `MaxBucketsPerAccount` | 20 | Maximum buckets including Default Bucket |
 | `TxTimeout` | 10 s | Per-operation timeout |
+| `WithBucketService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

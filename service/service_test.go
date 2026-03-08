@@ -1388,3 +1388,223 @@ func TestKYCService_InitiateAndComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// ─── WithXxx option functions ─────────────────────────────────────────────────
+
+// stubIdentityService is a no-op IdentityService used to test the WithIdentityService option.
+type stubIdentityService struct{}
+
+func (s *stubIdentityService) Create(_ context.Context, _ service.CreateIdentityRequest) (*service.CreateIdentityResult, error) {
+	return nil, nil
+}
+func (s *stubIdentityService) UpdateLegalName(_ context.Context, _ service.UpdateLegalNameRequest) (*model.IdentityVersion, error) {
+	return nil, nil
+}
+func (s *stubIdentityService) AddAddress(_ context.Context, _ service.AddAddressRequest) (*model.Address, *model.IdentityAddress, error) {
+	return nil, nil, nil
+}
+func (s *stubIdentityService) PromotePrimaryAddress(_ context.Context, _ service.PromotePrimaryAddressRequest) error {
+	return nil
+}
+func (s *stubIdentityService) GetIdentity(_ context.Context, _ model.ID) (*model.Identity, error) {
+	return nil, nil
+}
+func (s *stubIdentityService) CurrentVersion(_ context.Context, _ model.ID) (*model.IdentityVersion, error) {
+	return nil, nil
+}
+func (s *stubIdentityService) CurrentRisk(_ context.Context, _ model.ID) (*model.IdentityRiskVersion, error) {
+	return nil, nil
+}
+func (s *stubIdentityService) VerifyChain(_ context.Context, _ *model.IdentityVersion) (bool, error) {
+	return false, nil
+}
+
+// stubAccountService is a minimal AccountService implementation for testing.
+type stubAccountService struct{}
+
+func (s *stubAccountService) Open(_ context.Context, _ service.OpenAccountRequest) (*service.OpenAccountResult, error) {
+	return nil, nil
+}
+func (s *stubAccountService) ActivateAccount(_ context.Context, _, _, _ model.ID) error { return nil }
+func (s *stubAccountService) SetSweepOptimise(_ context.Context, _ model.ID, _ bool, _, _ model.ID) error {
+	return nil
+}
+func (s *stubAccountService) CreateStandingOrder(_ context.Context, _ service.CreateStandingOrderRequest) (*model.StandingOrder, error) {
+	return nil, nil
+}
+func (s *stubAccountService) GetAccount(_ context.Context, _ model.ID) (*model.Account, error) {
+	return nil, nil
+}
+func (s *stubAccountService) CurrentVersion(_ context.Context, _ model.ID) (*model.AccountVersion, error) {
+	return nil, nil
+}
+func (s *stubAccountService) CurrentUsability(_ context.Context, _ model.ID) (*model.AccountUsabilityState, error) {
+	return nil, nil
+}
+
+// stubBucketService is a minimal BucketService implementation for testing.
+type stubBucketService struct{}
+
+func (s *stubBucketService) CreateBucket(_ context.Context, _ service.CreateBucketRequest) (*model.BucketDefinition, *model.BucketVersion, error) {
+	return nil, nil, nil
+}
+func (s *stubBucketService) CloseBucket(_ context.Context, _ service.CloseBucketRequest) error {
+	return nil
+}
+func (s *stubBucketService) GetBalance(_ context.Context, _ model.ID) (*model.BucketBalance, error) {
+	return nil, nil
+}
+func (s *stubBucketService) GetDefinition(_ context.Context, _ model.ID) (*model.BucketDefinition, error) {
+	return nil, nil
+}
+func (s *stubBucketService) CurrentVersion(_ context.Context, _ model.ID) (*model.BucketVersion, error) {
+	return nil, nil
+}
+func (s *stubBucketService) ListBuckets(_ context.Context, _ model.ID) ([]*model.BucketDefinition, error) {
+	return nil, nil
+}
+
+// stubLedgerService is a minimal LedgerService implementation for testing.
+type stubLedgerService struct{}
+
+func (s *stubLedgerService) PostTransfer(_ context.Context, _ service.PostTransferRequest) (*service.PostTransferResult, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) PostFXTransfer(_ context.Context, _ service.PostFXTransferRequest) (*service.PostFXTransferResult, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) PostExternalCredit(_ context.Context, _ service.PostExternalCreditRequest) (*service.PostExternalCreditResult, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) ReverseEntry(_ context.Context, _, _, _ model.ID, _ string) (*model.LedgerEntry, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) GetBalance(_ context.Context, _ model.ID) (*model.BucketBalance, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) GetEntry(_ context.Context, _ model.ID) (*model.LedgerEntry, error) {
+	return nil, nil
+}
+func (s *stubLedgerService) ListEntries(_ context.Context, _ model.ID, _, _ time.Time) ([]*model.LedgerEntry, error) {
+	return nil, nil
+}
+
+// stubKYCService is a minimal KYCService implementation for testing.
+type stubKYCService struct{}
+
+func (s *stubKYCService) InitiateReview(_ context.Context, _ service.InitiateKYCReviewRequest) (*model.KYCRecord, error) {
+	return nil, nil
+}
+func (s *stubKYCService) CompleteReview(_ context.Context, _ service.CompleteKYCReviewRequest) error {
+	return nil
+}
+func (s *stubKYCService) RecordCheck(_ context.Context, _ service.RecordKYCCheckRequest) (*model.KYCCheck, error) {
+	return nil, nil
+}
+func (s *stubKYCService) LatestRecord(_ context.Context, _, _ string) (*model.KYCRecord, error) {
+	return nil, nil
+}
+func (s *stubKYCService) CurrentStatus(_ context.Context, _ model.ID) (*model.IdentityKYCStatus, error) {
+	return nil, nil
+}
+
+// stubFXService is a minimal FXService implementation for testing.
+type stubFXService struct{}
+
+func (s *stubFXService) PublishRate(_ context.Context, _ service.PublishRateRequest) (*model.FXRateRecord, error) {
+	return nil, nil
+}
+func (s *stubFXService) GetRate(_ context.Context, _, _ string, _ time.Time) (*model.FXRateRecord, error) {
+	return nil, nil
+}
+func (s *stubFXService) CreateConversion(_ context.Context, _ service.CreateConversionRequest) (*model.FXConversionRequest, error) {
+	return nil, nil
+}
+func (s *stubFXService) ExecuteConversion(_ context.Context, _ service.ExecuteConversionRequest) (*model.FXConversionRequest, error) {
+	return nil, nil
+}
+func (s *stubFXService) GetConversion(_ context.Context, _ model.ID) (*model.FXConversionRequest, error) {
+	return nil, nil
+}
+
+// stubSweepService is a minimal SweepService implementation for testing.
+type stubSweepService struct{}
+
+func (s *stubSweepService) CreateSweepRule(_ context.Context, _ service.CreateSweepRuleRequest) (*model.SweepRuleDefinition, error) {
+	return nil, nil
+}
+func (s *stubSweepService) ListActiveRules(_ context.Context, _ model.ID) ([]*model.SweepRuleDefinition, error) {
+	return nil, nil
+}
+func (s *stubSweepService) ExecuteSweep(_ context.Context, _ service.ExecuteSweepRequest) (*model.SweepExecution, error) {
+	return nil, nil
+}
+func (s *stubSweepService) ListExecutions(_ context.Context, _ model.ID) ([]*model.SweepExecution, error) {
+	return nil, nil
+}
+
+// stubEoDService is a minimal EoDService implementation for testing.
+type stubEoDService struct{}
+
+func (s *stubEoDService) RunEoD(_ context.Context, _ service.RunEoDRequest) (*service.RunEoDResult, error) {
+	return nil, nil
+}
+func (s *stubEoDService) GetSnapshot(_ context.Context, _ model.ID, _ time.Time) (*model.DailyBalanceSnapshot, error) {
+	return nil, nil
+}
+
+// TestWithServiceOverrides verifies that all With...() option functions correctly
+// override the default service implementations in New().
+func TestWithServiceOverrides(t *testing.T) {
+	st, err := sqlstore.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mgr, _ := chain.NewManager("test")
+
+	identity := &stubIdentityService{}
+	account := &stubAccountService{}
+	bucket := &stubBucketService{}
+	ledger := &stubLedgerService{}
+	kyc := &stubKYCService{}
+	fx := &stubFXService{}
+	sweep := &stubSweepService{}
+	eod := &stubEoDService{}
+
+	svc := service.New(st, mgr,
+		service.WithIdentityService(identity),
+		service.WithAccountService(account),
+		service.WithBucketService(bucket),
+		service.WithLedgerService(ledger),
+		service.WithKYCService(kyc),
+		service.WithFXService(fx),
+		service.WithSweepService(sweep),
+		service.WithEoDService(eod),
+	)
+
+	if svc.Identity != identity {
+		t.Error("WithIdentityService: expected stub to be set")
+	}
+	if svc.Account != account {
+		t.Error("WithAccountService: expected stub to be set")
+	}
+	if svc.Bucket != bucket {
+		t.Error("WithBucketService: expected stub to be set")
+	}
+	if svc.Ledger != ledger {
+		t.Error("WithLedgerService: expected stub to be set")
+	}
+	if svc.KYC != kyc {
+		t.Error("WithKYCService: expected stub to be set")
+	}
+	if svc.FX != fx {
+		t.Error("WithFXService: expected stub to be set")
+	}
+	if svc.Sweep != sweep {
+		t.Error("WithSweepService: expected stub to be set")
+	}
+	if svc.EoD != eod {
+		t.Error("WithEoDService: expected stub to be set")
+	}
+}

@@ -7,14 +7,14 @@ import "time"
 type Transaction struct {
 	TransactionID ID                `json:"transaction_id"`
 	AccountID     ID                `json:"account_id"`
-	InstructionID ID                `json:"instruction_id,omitempty"` // source instruction
-	OriginType    OriginType        `json:"origin_type"`
-	InitiatedBy   ID                `json:"initiated_by"`
-	InitiatedAt   time.Time         `json:"initiated_at"`
-	Status        TransactionStatus `json:"status"`
-	EntryIDs      []ID              `json:"entries"`
-	SettledAt     *time.Time        `json:"settled_at,omitempty"`
-	StFrom        time.Time         `json:"st_from"`
+	InstructionID ID                `json:"instruction_id,omitempty"` // FK → source instruction (standing order, sweep, etc.)
+	OriginType    OriginType        `json:"origin_type"`              // classification of what initiated this transaction
+	InitiatedBy   ID                `json:"initiated_by"`             // operator or system identity that initiated the transaction
+	InitiatedAt   time.Time         `json:"initiated_at"`             // when the transaction was created
+	Status        TransactionStatus `json:"status"`                   // PENDING, SETTLED, REVERSED, FAILED, or CANCELLED
+	EntryIDs      []ID              `json:"entries"`                  // IDs of all LedgerEntry records in this transaction
+	SettledAt     *time.Time        `json:"settled_at,omitempty"`     // when the transaction reached SETTLED status; nil = not yet settled
+	StFrom        time.Time         `json:"st_from"`                  // system time of insert; immutable
 }
 
 // LedgerEntry is a single immutable debit or credit record against a bucket.

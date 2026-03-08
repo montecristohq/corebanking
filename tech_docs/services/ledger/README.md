@@ -1,6 +1,8 @@
 # LedgerService
 
-Package: `service` — `service/ledger.go`
+`LedgerService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `ledgerService` struct in `service/ledger.go`.
+
+Accessed via `bank.Ledger()`. To inject a custom implementation pass `service.WithLedgerService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Implements double-entry bookkeeping: every balance-affecting operation posts a symmetric debit/credit pair. All ledger entries are immutable once written; corrections are separate reversal entries.
 
@@ -14,6 +16,15 @@ The ledger enforces:
 - **Chain integrity**: each entry has a chain token linking it to the previous entry for the same bucket.
 - **Rule set enforcement**: debit limits, balance minimums, allowed origins.
 - **Same-currency enforcement** for `PostTransfer` (use `PostFXTransfer` for cross-currency).
+
+---
+
+## Configuration
+
+| Option | Default | Description |
+|---|---|---|
+| `TxTimeout` | 10 s | Per-operation timeout |
+| `WithLedgerService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

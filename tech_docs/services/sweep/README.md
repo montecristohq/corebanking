@@ -1,6 +1,8 @@
 # SweepService
 
-Package: `service` — `service/sweep.go`
+`SweepService` is an **interface** defined in `service/service.go`. The default implementation is the unexported `sweepService` struct in `service/sweep.go`.
+
+Accessed via `bank.Sweep()`. To inject a custom implementation pass `service.WithSweepService(impl)` to `corebanking.Open` or `corebanking.OpenWithKey`.
 
 Manages sweep rule definitions and executes automated fund movements between buckets. Sweeps are triggered either manually or by EoD processing.
 
@@ -13,6 +15,15 @@ A **Sweep Rule** defines automated fund movements between a source and target bu
 Each execution produces an immutable `sweep_execution` record with one of three statuses: `COMPLETED`, `SKIPPED`, or `FAILED`.
 
 Same-currency sweeps use `LedgerService.PostTransfer`. Cross-currency sweeps use `FXService.CreateConversion` + `FXService.ExecuteConversion`.
+
+---
+
+## Configuration
+
+| Option | Default | Description |
+|---|---|---|
+| `TxTimeout` | 10 s | Per-operation timeout |
+| `WithSweepService(impl)` | default impl | Replaces the default implementation |
 
 ---
 

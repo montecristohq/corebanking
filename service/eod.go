@@ -11,30 +11,27 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// EoDService implements End-of-Day processing for the core banking system.
-// EoD is run once per business day per account and produces DailyBalanceSnapshot
-// records for every active bucket. It is idempotent: running it twice for the
-// same account and day produces a correction snapshot rather than a duplicate.
-type EoDService struct {
+// eodService is the default implementation of EoDService.
+type eodService struct {
 	svc *Services
 }
 
 // RunEoDRequest carries the data needed to run EoD processing for one account.
 type RunEoDRequest struct {
-	AccountID     model.ID
-	BusinessDay   time.Time // calendar date (UTC, midnight)
-	CutOffUTC     time.Time // exact UTC cut-off moment for the business day
-	EoDConfigID   model.ID
-	PrincipalID   model.ID
-	CorrelationID model.ID
+	AccountID     model.ID  // account to process
+	BusinessDay   time.Time // calendar date being closed (UTC midnight)
+	CutOffUTC     time.Time // exact UTC moment that defines the end of the business day
+	EoDConfigID   model.ID  // FK → EndOfDayConfig governing the cut-off rules for this account
+	PrincipalID   model.ID  // operator or system identity performing the action
+	CorrelationID model.ID  // trace ID linking this run to an originating scheduler event
 }
 
 // RunEoDResult summarises the outcome of an EoD processing run.
 type RunEoDResult struct {
-	AccountID   model.ID
-	BusinessDay time.Time
-	Snapshots   []*model.DailyBalanceSnapshot
-	SweepCount  int
+	AccountID   model.ID                      // account that was processed
+	BusinessDay time.Time                     // business day that was closed
+	Snapshots   []*model.DailyBalanceSnapshot // one snapshot per active bucket processed
+	SweepCount  int                           // number of EOD sweep rules that were executed
 }
 
 // RunEoD processes End-of-Day for a single account. For each active bucket it:
@@ -46,7 +43,7 @@ type RunEoDResult struct {
 //
 // The operation is bounded by EoDTimeout. Per-bucket errors are non-fatal and
 // are surfaced as events; the run continues with remaining buckets.
-func (es *EoDService) RunEoD(ctx context.Context, req RunEoDRequest) (*RunEoDResult, error) {
+func (es *eodService) RunEoD(ctx context.Context, req RunEoDRequest) (*RunEoDResult, error) {
 	eoTimeout := timer.After(ctx, es.svc.opts.EoDTimeout)
 	select {
 	case <-eoTimeout:
@@ -111,7 +108,7 @@ func (es *EoDService) RunEoD(ctx context.Context, req RunEoDRequest) (*RunEoDRes
 // processBucket handles EoD for a single bucket. All ledger mutations (assign
 // business_day, summarise) happen in one atomic transaction; the balance update
 // happens in a separate atomic transaction immediately after.
-func (es *EoDService) processBucket(
+func (es *eodService) processBucket(
 	ctx context.Context,
 	req RunEoDRequest,
 	bucketDef *model.BucketDefinition,
@@ -238,7 +235,7 @@ func (es *EoDService) processBucket(
 // executed in cost-optimal order and the default bucket is protected so that
 // next-day standing-order and direct-debit obligations can always be met.
 // Otherwise rules are executed in priority order (lowest priority number first).
-func (es *EoDService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int, error) {
+func (es *eodService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int, error) {
 	rules, err := es.svc.store.ActiveSweepRules(ctx, req.AccountID)
 	if err != nil {
 		return 0, fmt.Errorf("list sweep rules: %w", err)
@@ -317,7 +314,7 @@ func (es *EoDService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int,
 // nextDayObligations returns the total amount (in the account's primary currency)
 // that must be retained in the default bucket to honour all known next-day
 // standing-order and direct-debit obligations.
-func (es *EoDService) nextDayObligations(ctx context.Context, accountID model.ID, businessDay time.Time) int64 {
+func (es *eodService) nextDayObligations(ctx context.Context, accountID model.ID, businessDay time.Time) int64 {
 	nextDay := businessDay.AddDate(0, 0, 1)
 
 	// Standing orders due on the next business day.
@@ -369,7 +366,7 @@ func standingOrderDueOn(o *model.StandingOrder, date time.Time) bool {
 
 // computeInterest calculates one day's accrued interest for a bucket using its
 // interest structure. Returns the accrued amount in minor units.
-func (es *EoDService) computeInterest(ctx context.Context, ver *model.BucketVersion, bal *model.BucketBalance, _ time.Time) int64 {
+func (es *eodService) computeInterest(ctx context.Context, ver *model.BucketVersion, bal *model.BucketBalance, _ time.Time) int64 {
 	is, err := es.svc.store.GetInterestStructure(ctx, ver.InterestStructureID)
 	if err != nil || len(is.Tiers) == 0 {
 		return 0
@@ -406,7 +403,7 @@ func (es *EoDService) computeInterest(ctx context.Context, ver *model.BucketVers
 }
 
 // GetSnapshot returns the latest snapshot for a bucket on a given business day.
-func (es *EoDService) GetSnapshot(ctx context.Context, bucketID model.ID, businessDay time.Time) (*model.DailyBalanceSnapshot, error) {
+func (es *eodService) GetSnapshot(ctx context.Context, bucketID model.ID, businessDay time.Time) (*model.DailyBalanceSnapshot, error) {
 	return es.svc.store.SnapshotForDay(ctx, bucketID, businessDay)
 }
 

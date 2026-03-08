@@ -11,41 +11,39 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// LedgerService implements double-entry bookkeeping for the core banking system.
-// Every balance-affecting operation posts a symmetric debit/credit pair.
-// All ledger entries are immutable once written; corrections are reversals.
-type LedgerService struct {
+// ledgerService is the default implementation of LedgerService.
+type ledgerService struct {
 	svc *Services
 }
 
 // PostTransferRequest carries the data needed to post an inter-bucket transfer.
 type PostTransferRequest struct {
-	AccountID     model.ID
-	FromBucketID  model.ID
-	ToBucketID    model.ID
-	Amount        finance.Money // amount in the currency's minor units (currency embedded)
-	OriginType    model.OriginType
-	PrincipalID   model.ID
-	CorrelationID model.ID
-	Narrative     string
-	FXConvID      model.ID  // set when this transfer is a leg of an FX conversion
-	SweepExecID   model.ID  // set when this transfer is a sweep execution
-	ValueDate     time.Time // defaults to today if zero
+	AccountID     model.ID         // account that owns both buckets
+	FromBucketID  model.ID         // source (debit) bucket
+	ToBucketID    model.ID         // destination (credit) bucket
+	Amount        finance.Money    // amount in the currency's minor units (currency embedded)
+	OriginType    model.OriginType // classification of the transfer origin (e.g. INTERNAL_TRANSFER)
+	PrincipalID   model.ID         // operator or system identity performing the action
+	CorrelationID model.ID         // trace ID linking this request to an originating event
+	Narrative     string           // free-text description recorded on the ledger entries
+	FXConvID      model.ID         // set when this transfer is a leg of an FX conversion
+	SweepExecID   model.ID         // set when this transfer is a sweep execution
+	ValueDate     time.Time        // economic value date; defaults to today if zero
 }
 
 // PostTransferResult contains the created ledger entries and updated balances.
 type PostTransferResult struct {
-	Transaction *model.Transaction
-	DebitEntry  *model.LedgerEntry
-	CreditEntry *model.LedgerEntry
-	FromBalance *model.BucketBalance // updated debit-side balance
-	ToBalance   *model.BucketBalance // updated credit-side balance
+	Transaction *model.Transaction   // transaction grouping the debit and credit entries
+	DebitEntry  *model.LedgerEntry   // debit entry posted against the source bucket
+	CreditEntry *model.LedgerEntry   // credit entry posted against the destination bucket
+	FromBalance *model.BucketBalance // updated debit-side balance after the transfer
+	ToBalance   *model.BucketBalance // updated credit-side balance after the transfer
 }
 
 // PostTransfer posts a double-entry inter-bucket transfer, enforcing all
 // applicable BucketRuleSet constraints. Uses timer.After internally to ensure
 // the operation fails cleanly on timeout.
-func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferRequest) (*PostTransferResult, error) {
+func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferRequest) (*PostTransferResult, error) {
 	// Check operation timeout before doing any DB work.
 	timeout := timer.After(ctx, ls.svc.opts.TxTimeout)
 	select {
@@ -276,30 +274,30 @@ func (ls *LedgerService) PostTransfer(ctx context.Context, req PostTransferReque
 // are in different currencies. Both entries and both balance updates are written
 // atomically in a single database transaction.
 type PostFXTransferRequest struct {
-	AccountID    model.ID
-	FromBucketID model.ID
-	ToBucketID   model.ID
-	SourceAmount finance.Money // amount debited from source bucket (with source currency)
-	TargetAmount finance.Money // amount credited to target bucket (with target currency)
-	FXConvID     model.ID
-	PrincipalID  model.ID
-	CorrelationID model.ID
-	Narrative    string
+	AccountID     model.ID      // account that owns both buckets
+	FromBucketID  model.ID      // source (debit) bucket in the source currency
+	ToBucketID    model.ID      // destination (credit) bucket in the target currency
+	SourceAmount  finance.Money // amount debited from source bucket (currency embedded)
+	TargetAmount  finance.Money // amount credited to target bucket (currency embedded)
+	FXConvID      model.ID      // FK → FXConversionRequest being executed
+	PrincipalID   model.ID      // operator or system identity performing the action
+	CorrelationID model.ID      // trace ID linking this request to an originating event
+	Narrative     string        // free-text description recorded on the ledger entries
 }
 
 // PostFXTransferResult holds the created records for an FX transfer.
 type PostFXTransferResult struct {
-	Transaction *model.Transaction
-	DebitEntry  *model.LedgerEntry
-	CreditEntry *model.LedgerEntry
-	FromBalance *model.BucketBalance
-	ToBalance   *model.BucketBalance
+	Transaction *model.Transaction   // transaction grouping the cross-currency debit and credit entries
+	DebitEntry  *model.LedgerEntry   // debit entry in the source currency against the source bucket
+	CreditEntry *model.LedgerEntry   // credit entry in the target currency against the destination bucket
+	FromBalance *model.BucketBalance // updated source bucket balance after the debit
+	ToBalance   *model.BucketBalance // updated destination bucket balance after the credit
 }
 
 // PostFXTransfer posts a cross-currency double-entry transfer. The debit is
 // posted in the source currency and the credit in the target currency. Both
 // balance updates occur atomically within a single database transaction.
-func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferRequest) (*PostFXTransferResult, error) {
+func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferRequest) (*PostFXTransferResult, error) {
 	timeout := timer.After(ctx, ls.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -463,7 +461,7 @@ func (ls *LedgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 }
 
 // PostExternalCredit posts an inbound credit from an external counterparty to a bucket.
-func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExternalCreditRequest) (*PostExternalCreditResult, error) {
+func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExternalCreditRequest) (*PostExternalCreditResult, error) {
 	timeout := timer.After(ctx, ls.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -606,26 +604,26 @@ func (ls *LedgerService) PostExternalCredit(ctx context.Context, req PostExterna
 
 // PostExternalCreditRequest carries data for an inbound external credit.
 type PostExternalCreditRequest struct {
-	AccountID        model.ID
-	BucketID         model.ID
-	Amount           finance.Money // amount with embedded currency
-	PaymentReference string
-	PrincipalID      model.ID
-	CorrelationID    model.ID
-	Narrative        string
-	ValueDate        time.Time
+	AccountID        model.ID      // account receiving the credit
+	BucketID         model.ID      // target bucket to credit
+	Amount           finance.Money // inbound amount with embedded currency
+	PaymentReference string        // payment reference supplied by the external sender
+	PrincipalID      model.ID      // operator or system identity performing the action
+	CorrelationID    model.ID      // trace ID linking this request to an originating event
+	Narrative        string        // free-text description recorded on the ledger entry
+	ValueDate        time.Time     // economic value date for the credit
 }
 
 // PostExternalCreditResult is returned after a successful inbound credit.
 type PostExternalCreditResult struct {
-	Transaction *model.Transaction
-	Entry       *model.LedgerEntry
-	NewBalance  *model.BucketBalance
+	Transaction *model.Transaction   // transaction record for the inbound credit
+	Entry       *model.LedgerEntry   // credit ledger entry posted against the bucket
+	NewBalance  *model.BucketBalance // updated bucket balance after the credit
 }
 
 // ReverseEntry posts a reversal entry for a previously posted ledger entry.
 // The original entry is marked as reversed; the new entry carries origin_type = CORRECTION.
-func (ls *LedgerService) ReverseEntry(ctx context.Context, originalEntryID, principalID, correlationID model.ID, reason string) (*model.LedgerEntry, error) {
+func (ls *ledgerService) ReverseEntry(ctx context.Context, originalEntryID, principalID, correlationID model.ID, reason string) (*model.LedgerEntry, error) {
 	timeout := timer.After(ctx, ls.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -728,24 +726,24 @@ func (ls *LedgerService) ReverseEntry(ctx context.Context, originalEntryID, prin
 }
 
 // GetBalance returns the current bucket balance.
-func (ls *LedgerService) GetBalance(ctx context.Context, bucketID model.ID) (*model.BucketBalance, error) {
+func (ls *ledgerService) GetBalance(ctx context.Context, bucketID model.ID) (*model.BucketBalance, error) {
 	return ls.svc.store.CurrentBucketBalance(ctx, bucketID)
 }
 
 // GetEntry retrieves a single ledger entry.
-func (ls *LedgerService) GetEntry(ctx context.Context, entryID model.ID) (*model.LedgerEntry, error) {
+func (ls *ledgerService) GetEntry(ctx context.Context, entryID model.ID) (*model.LedgerEntry, error) {
 	return ls.svc.store.GetLedgerEntry(ctx, entryID)
 }
 
 // ListEntries returns ledger entries for a bucket within a time window.
-func (ls *LedgerService) ListEntries(ctx context.Context, bucketID model.ID, from, to time.Time) ([]*model.LedgerEntry, error) {
+func (ls *ledgerService) ListEntries(ctx context.Context, bucketID model.ID, from, to time.Time) ([]*model.LedgerEntry, error) {
 	return ls.svc.store.BucketLedgerEntries(ctx, bucketID, from, to)
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 // validateDebit enforces BucketRuleSet constraints for a debit operation.
-func (ls *LedgerService) validateDebit(ctx context.Context, def *model.BucketDefinition, ver *model.BucketVersion, bal *model.BucketBalance, req PostTransferRequest) error {
+func (ls *ledgerService) validateDebit(ctx context.Context, def *model.BucketDefinition, ver *model.BucketVersion, bal *model.BucketBalance, req PostTransferRequest) error {
 	rs, err := ls.svc.store.GetBucketRuleSet(ctx, ver.RuleSetID)
 	if err != nil {
 		return nil // if rule set not found, skip validation (fail-open for robustness)
@@ -799,7 +797,7 @@ func (ls *LedgerService) validateDebit(ctx context.Context, def *model.BucketDef
 }
 
 // validateCredit enforces BucketRuleSet constraints for a credit operation.
-func (ls *LedgerService) validateCredit(_ context.Context, _ *model.BucketDefinition, ver *model.BucketVersion, _ *model.BucketBalance, req PostTransferRequest) error {
+func (ls *ledgerService) validateCredit(_ context.Context, _ *model.BucketDefinition, ver *model.BucketVersion, _ *model.BucketBalance, req PostTransferRequest) error {
 	// Origin restriction would be checked here if needed.
 	_ = ver
 	_ = req
@@ -807,7 +805,7 @@ func (ls *LedgerService) validateCredit(_ context.Context, _ *model.BucketDefini
 }
 
 // computeLedgerChain builds the chain token for a new ledger entry.
-func (ls *LedgerService) computeLedgerChain(ctx context.Context, bucketID, entryID, txID string, entryType model.EntryType, amount, before, after int64) (string, error) {
+func (ls *ledgerService) computeLedgerChain(ctx context.Context, bucketID, entryID, txID string, entryType model.EntryType, amount, before, after int64) (string, error) {
 	db := ls.svc.store.DB()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

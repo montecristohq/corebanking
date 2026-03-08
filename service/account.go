@@ -10,36 +10,35 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// AccountService manages account reference data: opening, status transitions,
-// usability evaluation, and external identifiers.
-type AccountService struct {
+// accountService is the default implementation of AccountService.
+type accountService struct {
 	svc *Services
 }
 
 // OpenAccountRequest carries the data needed to open a new account.
 type OpenAccountRequest struct {
-	OwnerIdentityID model.ID
-	AccountName     string
-	ProductCode     string
+	OwnerIdentityID model.ID // identity that owns and controls this account
+	AccountName     string   // human-readable name for the account (e.g. "John Smith — Current")
+	ProductCode     string   // institution product code governing the account terms
 	AddressID       model.ID // account jurisdiction address (FK → Address)
-	EoDConfigID     model.ID // FK → EndOfDayConfig (may be "" if not yet set)
-	Currency        string   // ISO-4217; becomes the primary currency
-	PrincipalID     model.ID
-	CorrelationID   model.ID
+	EoDConfigID     model.ID // FK → EndOfDayConfig; may be "" if EoD config is assigned later
+	Currency        string   // ISO-4217 code; permanently defines the primary currency via the Default Bucket
+	PrincipalID     model.ID // operator or system identity performing the action
+	CorrelationID   model.ID // trace ID linking this request to an originating event
 }
 
 // OpenAccountResult is returned after successful account opening.
 type OpenAccountResult struct {
-	Account       *model.Account
-	Version       *model.AccountVersion
-	DefaultBucket *model.BucketDefinition
-	Balance       *model.BucketBalance
+	Account       *model.Account          // newly created immutable account core record
+	Version       *model.AccountVersion   // initial account version with PENDING status
+	DefaultBucket *model.BucketDefinition // automatically created Default Bucket
+	Balance       *model.BucketBalance    // initial zero balance record for the Default Bucket
 }
 
 // Open opens a new account with a Default Bucket and initial PENDING status.
 // The Default Bucket is created with the TRANSACTIONAL trait only.
 // The account transitions to ACTIVE once all KYC usability conditions are met.
-func (as *AccountService) Open(ctx context.Context, req OpenAccountRequest) (*OpenAccountResult, error) {
+func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*OpenAccountResult, error) {
 	timeout := timer.After(ctx, as.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -188,7 +187,7 @@ func (as *AccountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 }
 
 // ActivateAccount transitions a PENDING account to ACTIVE once KYC conditions are met.
-func (as *AccountService) ActivateAccount(ctx context.Context, accountID, principalID, correlationID model.ID) error {
+func (as *accountService) ActivateAccount(ctx context.Context, accountID, principalID, correlationID model.ID) error {
 	timeout := timer.After(ctx, as.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -264,7 +263,7 @@ func (as *AccountService) ActivateAccount(ctx context.Context, accountID, princi
 // creating a new version record. When enabled, EoD sweep rules are executed in
 // cost-optimal order and the default bucket is protected to cover next-day
 // standing-order and direct-debit obligations.
-func (as *AccountService) SetSweepOptimise(ctx context.Context, accountID model.ID, enabled bool, principalID, correlationID model.ID) error {
+func (as *accountService) SetSweepOptimise(ctx context.Context, accountID model.ID, enabled bool, principalID, correlationID model.ID) error {
 	timeout := timer.After(ctx, as.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -317,21 +316,21 @@ func (as *AccountService) SetSweepOptimise(ctx context.Context, accountID model.
 
 // CreateStandingOrderRequest carries the data for registering a new standing order.
 type CreateStandingOrderRequest struct {
-	AccountID       model.ID
-	PayeeIdentifier map[string]string
-	AmountMinor     int64
-	Currency        string
-	Frequency       model.PaymentFrequency
-	FirstPayment    time.Time
-	LastPayment     *time.Time
-	Reference       string
-	PrincipalID     model.ID
-	CorrelationID   model.ID
-	RecordReason    string
+	AccountID       model.ID          // account on which the standing order is registered
+	PayeeIdentifier map[string]string // scheme-specific payee fields (e.g. {"sort_code": "…", "account_number": "…"})
+	AmountMinor     int64             // payment amount in the currency's minor units
+	Currency        string            // ISO-4217 currency code for the payment
+	Frequency       model.PaymentFrequency // how often the payment repeats (MONTHLY, QUARTERLY, etc.)
+	FirstPayment    time.Time         // date of the first payment
+	LastPayment     *time.Time        // date of the final payment; nil means open-ended
+	Reference       string            // free-text payment reference presented to the payee (optional)
+	PrincipalID     model.ID          // operator or system identity performing the action
+	CorrelationID   model.ID          // trace ID linking this request to an originating event
+	RecordReason    string            // audit note explaining the reason for creating the order
 }
 
 // CreateStandingOrder registers a new standing order on the account.
-func (as *AccountService) CreateStandingOrder(ctx context.Context, req CreateStandingOrderRequest) (*model.StandingOrder, error) {
+func (as *accountService) CreateStandingOrder(ctx context.Context, req CreateStandingOrderRequest) (*model.StandingOrder, error) {
 	now := model.Now()
 	o := &model.StandingOrder{
 		OrderID:   model.NewID(),
@@ -357,16 +356,16 @@ func (as *AccountService) CreateStandingOrder(ctx context.Context, req CreateSta
 }
 
 // GetAccount returns the account core record.
-func (as *AccountService) GetAccount(ctx context.Context, id model.ID) (*model.Account, error) {
+func (as *accountService) GetAccount(ctx context.Context, id model.ID) (*model.Account, error) {
 	return as.svc.store.GetAccount(ctx, id)
 }
 
 // CurrentVersion returns the current account version.
-func (as *AccountService) CurrentVersion(ctx context.Context, id model.ID) (*model.AccountVersion, error) {
+func (as *accountService) CurrentVersion(ctx context.Context, id model.ID) (*model.AccountVersion, error) {
 	return as.svc.store.CurrentAccountVersion(ctx, id)
 }
 
 // CurrentUsability returns the current usability state for an account.
-func (as *AccountService) CurrentUsability(ctx context.Context, accountID model.ID) (*model.AccountUsabilityState, error) {
+func (as *accountService) CurrentUsability(ctx context.Context, accountID model.ID) (*model.AccountUsabilityState, error) {
 	return as.svc.store.CurrentAccountUsability(ctx, accountID)
 }

@@ -12,27 +12,27 @@ import (
 	"gitlab.com/possumco/corebanking/model"
 )
 
-// FXService manages FX rate publication and conversion request lifecycle.
-type FXService struct {
+// fxService is the default implementation of FXService.
+type fxService struct {
 	svc *Services
 }
 
 // PublishRateRequest carries the data for publishing a new FX rate.
 type PublishRateRequest struct {
-	BaseCurrency    string
-	QuoteCurrency   string
-	MidRate         float64
-	BuyRate         float64
-	SellRate        float64
-	SpreadBps       float64
-	Source          model.FXProcess
-	SourceReference string
-	ValidFrom       time.Time
-	ValidTo         time.Time
+	BaseCurrency    string          // ISO-4217 base currency (e.g. "GBP")
+	QuoteCurrency   string          // ISO-4217 quote currency (e.g. "EUR")
+	MidRate         float64         // mid-market rate (base units of quote per one unit of base)
+	BuyRate         float64         // rate at which the institution buys base currency
+	SellRate        float64         // rate at which the institution sells base currency
+	SpreadBps       float64         // bid-ask spread in basis points
+	Source          model.FXProcess // process that produced this rate (LIVE_RATE, SPOT, etc.)
+	SourceReference string          // provider's rate ID or reference (optional)
+	ValidFrom       time.Time       // start of the rate's validity window (inclusive)
+	ValidTo         time.Time       // end of the rate's validity window (exclusive)
 }
 
 // PublishRate records an FX rate for a currency pair.
-func (fs *FXService) PublishRate(ctx context.Context, req PublishRateRequest) (*model.FXRateRecord, error) {
+func (fs *fxService) PublishRate(ctx context.Context, req PublishRateRequest) (*model.FXRateRecord, error) {
 	timeout := timer.After(ctx, fs.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -69,26 +69,26 @@ func (fs *FXService) PublishRate(ctx context.Context, req PublishRateRequest) (*
 }
 
 // GetRate returns the best available FX rate for a pair at a given time.
-func (fs *FXService) GetRate(ctx context.Context, base, quote string, at time.Time) (*model.FXRateRecord, error) {
+func (fs *fxService) GetRate(ctx context.Context, base, quote string, at time.Time) (*model.FXRateRecord, error) {
 	return fs.svc.store.BestFXRate(ctx, base, quote, at.Format(time.RFC3339Nano))
 }
 
 // CreateConversionRequest carries the data to initiate a new FX conversion.
 type CreateConversionRequest struct {
-	AccountID             model.ID
-	TriggeringInstruction model.ID
-	InstructionType       model.FXInstructionType
-	SourceBucketID        model.ID
-	TargetBucketID        model.ID
-	SourceCurrency        string
-	TargetCurrency        string
-	FixedSide             model.FixedSide
-	FixedAmount           finance.Money // amount on the fixed side (currency embedded)
-	FXProcess             model.FXProcess
+	AccountID             model.ID                // account on which the conversion is being initiated
+	TriggeringInstruction model.ID                // ID of the instruction that triggered this conversion (e.g. sweep rule ID)
+	InstructionType       model.FXInstructionType // type of instruction triggering the conversion
+	SourceBucketID        model.ID                // bucket from which funds are debited (source currency)
+	TargetBucketID        model.ID                // bucket to which funds are credited (target currency)
+	SourceCurrency        string                  // ISO-4217 source currency code
+	TargetCurrency        string                  // ISO-4217 target currency code
+	FixedSide             model.FixedSide         // whether SOURCE or TARGET amount is fixed
+	FixedAmount           finance.Money           // amount on the fixed side (currency embedded)
+	FXProcess             model.FXProcess         // execution process (LIVE_RATE, QUOTED_ACCEPTED, etc.)
 }
 
 // CreateConversion creates a pending FX conversion request in PENDING_RATE_REQUEST state.
-func (fs *FXService) CreateConversion(ctx context.Context, req CreateConversionRequest) (*model.FXConversionRequest, error) {
+func (fs *fxService) CreateConversion(ctx context.Context, req CreateConversionRequest) (*model.FXConversionRequest, error) {
 	timeout := timer.After(ctx, fs.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -120,15 +120,15 @@ func (fs *FXService) CreateConversion(ctx context.Context, req CreateConversionR
 
 // ExecuteConversionRequest carries parameters for executing a pending FX conversion.
 type ExecuteConversionRequest struct {
-	RequestID     model.ID
-	PrincipalID   model.ID
-	CorrelationID model.ID
+	RequestID     model.ID // FK → FXConversionRequest to execute
+	PrincipalID   model.ID // operator or system identity performing the action
+	CorrelationID model.ID // trace ID linking this request to an originating event
 }
 
 // ExecuteConversion executes an FX conversion: fetches the current rate, computes
 // source and target amounts, posts a cross-currency double-entry atomically, and
 // marks the conversion request as EXECUTED.
-func (fs *FXService) ExecuteConversion(ctx context.Context, req ExecuteConversionRequest) (*model.FXConversionRequest, error) {
+func (fs *fxService) ExecuteConversion(ctx context.Context, req ExecuteConversionRequest) (*model.FXConversionRequest, error) {
 	timeout := timer.After(ctx, fs.svc.opts.TxTimeout)
 	select {
 	case <-timeout:
@@ -211,6 +211,6 @@ func (fs *FXService) ExecuteConversion(ctx context.Context, req ExecuteConversio
 }
 
 // GetConversion returns an FX conversion request by ID.
-func (fs *FXService) GetConversion(ctx context.Context, requestID model.ID) (*model.FXConversionRequest, error) {
+func (fs *fxService) GetConversion(ctx context.Context, requestID model.ID) (*model.FXConversionRequest, error) {
 	return fs.svc.store.GetFXConversionRequest(ctx, requestID)
 }

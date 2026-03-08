@@ -37,7 +37,7 @@ func main() {
 
 	// ─── 1. Create identity ────────────────────────────────────────────────
 
-	idResult, err := bank.Identity.Create(ctx, service.CreateIdentityRequest{
+	idResult, err := bank.Identity().Create(ctx, service.CreateIdentityRequest{
 		IdentityType:       model.IdentityTypeNaturalPerson,
 		LegalName:          "Jane Smith",
 		DisplayName:        "Jane",
@@ -55,7 +55,7 @@ func main() {
 
 	// ─── 2. Initiate KYC ───────────────────────────────────────────────────
 
-	kycRecord, err := bank.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+	kycRecord, err := bank.KYC().InitiateReview(ctx, service.InitiateKYCReviewRequest{
 		IdentityID:       identityID,
 		JurisdictionCode: "GB",
 		ReviewType:       model.KYCInitial,
@@ -69,7 +69,7 @@ func main() {
 	fmt.Printf("KYC review initiated: %s (outcome: %s)\n", kycRecord.KYCRecordID, kycRecord.Outcome)
 
 	// Complete KYC with a pass.
-	if err := bank.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+	if err := bank.KYC().CompleteReview(ctx, service.CompleteKYCReviewRequest{
 		KYCRecordID:       kycRecord.KYCRecordID,
 		IdentityID:        identityID,
 		JurisdictionCode:  "GB",
@@ -85,7 +85,7 @@ func main() {
 
 	// ─── 3. Open account ───────────────────────────────────────────────────
 
-	acctResult, err := bank.Account.Open(ctx, service.OpenAccountRequest{
+	acctResult, err := bank.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityID: identityID,
 		AccountName:     "Jane Smith Current",
 		ProductCode:     "RETAIL_CURRENT",
@@ -101,7 +101,7 @@ func main() {
 	fmt.Printf("Account opened: %s (status: %s)\n", accountID, acctResult.Version.AccountStatus)
 
 	// Activate account.
-	if err := bank.Account.ActivateAccount(ctx, accountID, principal, correlation); err != nil {
+	if err := bank.Account().ActivateAccount(ctx, accountID, principal, correlation); err != nil {
 		log.Fatal("activate account:", err)
 	}
 	fmt.Println("Account activated: ACTIVE")
@@ -109,7 +109,7 @@ func main() {
 	// ─── 4. Create a savings bucket ───────────────────────────────────────
 
 	minBalance := int64(100_00) // £100.00
-	savingsBucket, _, err := bank.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
+	savingsBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
 		Currency:   "GBP",
 		BucketName: "Easy Access Savings",
@@ -130,7 +130,7 @@ func main() {
 	// ─── 5. Fund the account (external credit) ────────────────────────────
 
 	gbp, _ := finance.Get("GBP")
-	creditResult, err := bank.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
+	creditResult, err := bank.Ledger().PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:        accountID,
 		BucketID:         defaultBucketID,
 		Amount:           finance.New(2500_00, gbp), // £2,500.00
@@ -147,7 +147,7 @@ func main() {
 
 	// ─── 6. Transfer to savings ───────────────────────────────────────────
 
-	transferResult, err := bank.Ledger.PostTransfer(ctx, service.PostTransferRequest{
+	transferResult, err := bank.Ledger().PostTransfer(ctx, service.PostTransferRequest{
 		AccountID:     accountID,
 		FromBucketID:  defaultBucketID,
 		ToBucketID:    savingsBucket.BucketID,
@@ -165,8 +165,8 @@ func main() {
 
 	// ─── 7. Check balances ────────────────────────────────────────────────
 
-	currentBal, _ := bank.Ledger.GetBalance(ctx, defaultBucketID)
-	savingsBal, _ := bank.Ledger.GetBalance(ctx, savingsBucket.BucketID)
+	currentBal, _ := bank.Ledger().GetBalance(ctx, defaultBucketID)
+	savingsBal, _ := bank.Ledger().GetBalance(ctx, savingsBucket.BucketID)
 	fmt.Printf("Current account balance: £%.2f\n", float64(currentBal.CurrentBalance)/100)
 	fmt.Printf("Savings balance:         £%.2f\n", float64(savingsBal.CurrentBalance)/100)
 
@@ -175,7 +175,7 @@ func main() {
 	businessDay := time.Now().UTC().Truncate(24 * time.Hour)
 	cutOff := businessDay.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 
-	eodResult, err := bank.EoD.RunEoD(ctx, service.RunEoDRequest{
+	eodResult, err := bank.EoD().RunEoD(ctx, service.RunEoDRequest{
 		AccountID:     accountID,
 		BusinessDay:   businessDay,
 		CutOffUTC:     cutOff,
