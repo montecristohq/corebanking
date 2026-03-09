@@ -3,7 +3,6 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -14,17 +13,17 @@ import (
 
 // InsertAddress inserts a new bi-temporal address record.
 func (s *Store) InsertAddress(ctx context.Context, a *model.Address) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertAddress(ctx, tx, a)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertAddress(ctx, tx, a, s.rebind)
 	})
 }
 
-func insertAddress(ctx context.Context, tx *sql.Tx, a *model.Address) error {
-	_, err := tx.ExecContext(ctx, `
+func insertAddress(ctx context.Context, tx *sql.Tx, a *model.Address, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO address (address_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  address_type,line_1,line_2,line_3,city,region,postal_code,country,
 		  jurisdiction_code,is_verified,verified_at,verified_by,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		a.AddressID, ts(a.VtFrom), tsPtr(a.VtTo), ts(a.StFrom), tsPtr(a.StTo),
 		a.RecordedBy, a.RecordReason,
 		string(a.AddressType), a.Line1, nullStr(a.Line2), nullStr(a.Line3),
@@ -37,7 +36,7 @@ func insertAddress(ctx context.Context, tx *sql.Tx, a *model.Address) error {
 
 // GetAddress retrieves the current address record by ID.
 func (s *Store) GetAddress(ctx context.Context, id string) (*model.Address, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT address_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  address_type,line_1,line_2,line_3,city,region,postal_code,country,
 		  jurisdiction_code,is_verified,verified_at,verified_by,chain_token
@@ -82,22 +81,22 @@ func scanAddress(row *sql.Row) (*model.Address, error) {
 
 // InsertIdentity inserts an identity core record.
 func (s *Store) InsertIdentity(ctx context.Context, id *model.Identity) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertIdentity(ctx, tx, id)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertIdentity(ctx, tx, id, s.rebind)
 	})
 }
 
-func insertIdentity(ctx context.Context, tx *sql.Tx, id *model.Identity) error {
-	_, err := tx.ExecContext(ctx,
+func insertIdentity(ctx context.Context, tx *sql.Tx, id *model.Identity, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(
 		`INSERT INTO identity (identity_id,identity_type,created_at,created_by)
-		 VALUES (?,?,?,?)`,
+		 VALUES (?,?,?,?)`),
 		id.IdentityID, string(id.IdentityType), ts(id.CreatedAt), id.CreatedBy)
 	return err
 }
 
 // GetIdentity retrieves an identity core record.
 func (s *Store) GetIdentity(ctx context.Context, id string) (*model.Identity, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.queryRow(ctx,
 		`SELECT identity_id,identity_type,created_at,created_by FROM identity WHERE identity_id = ?`, id)
 	var iden model.Identity
 	var createdAt string
@@ -113,17 +112,17 @@ func (s *Store) GetIdentity(ctx context.Context, id string) (*model.Identity, er
 
 // InsertIdentityVersion inserts a new bi-temporal identity version record.
 func (s *Store) InsertIdentityVersion(ctx context.Context, v *model.IdentityVersion) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertIdentityVersion(ctx, tx, v)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertIdentityVersion(ctx, tx, v, s.rebind)
 	})
 }
 
-func insertIdentityVersion(ctx context.Context, tx *sql.Tx, v *model.IdentityVersion) error {
-	_, err := tx.ExecContext(ctx, `
+func insertIdentityVersion(ctx context.Context, tx *sql.Tx, v *model.IdentityVersion, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO identity_version
 		  (version_id,identity_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		   legal_name,display_name,contact_email,contact_phone,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		v.VersionID, v.IdentityID,
 		ts(v.VtFrom), tsPtr(v.VtTo), ts(v.StFrom), tsPtr(v.StTo),
 		v.RecordedBy, v.RecordReason,
@@ -136,21 +135,21 @@ func insertIdentityVersion(ctx context.Context, tx *sql.Tx, v *model.IdentityVer
 
 // CloseIdentityVersion sets vt_to and st_to on the given version record.
 func (s *Store) CloseIdentityVersion(ctx context.Context, versionID string, vtTo, stTo time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return closeIdentityVersion(ctx, tx, versionID, vtTo, stTo)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return closeIdentityVersion(ctx, tx, versionID, vtTo, stTo, s.rebind)
 	})
 }
 
-func closeIdentityVersion(ctx context.Context, tx *sql.Tx, versionID string, vtTo, stTo time.Time) error {
-	_, err := tx.ExecContext(ctx,
-		`UPDATE identity_version SET vt_to=?, st_to=? WHERE version_id=?`,
+func closeIdentityVersion(ctx context.Context, tx *sql.Tx, versionID string, vtTo, stTo time.Time, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(
+		`UPDATE identity_version SET vt_to=?, st_to=? WHERE version_id=?`),
 		ts(vtTo), ts(stTo), versionID)
 	return err
 }
 
 // CurrentIdentityVersion returns the current system-view version (vt_to IS NULL AND st_to IS NULL).
 func (s *Store) CurrentIdentityVersion(ctx context.Context, identityID string) (*model.IdentityVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT version_id,identity_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  legal_name,display_name,contact_email,contact_phone,chain_token
 		FROM identity_version
@@ -162,7 +161,7 @@ func (s *Store) CurrentIdentityVersion(ctx context.Context, identityID string) (
 // LastIdentityVersion returns the most recent version (by st_from) regardless of st_to.
 // Used to get the prior chain token when creating a new version.
 func (s *Store) LastIdentityVersion(ctx context.Context, identityID string) (*model.IdentityVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT version_id,identity_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  legal_name,display_name,contact_email,contact_phone,chain_token
 		FROM identity_version
@@ -175,7 +174,7 @@ func (s *Store) LastIdentityVersion(ctx context.Context, identityID string) (*mo
 // before the given st_from value (i.e. the version that preceded this one).
 // Returns errNotFound if there is no prior version (genesis).
 func (s *Store) PriorIdentityVersion(ctx context.Context, identityID string, beforeStFrom time.Time) (*model.IdentityVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT version_id,identity_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  legal_name,display_name,contact_email,contact_phone,chain_token
 		FROM identity_version
@@ -211,17 +210,17 @@ func scanIdentityVersion(row *sql.Row) (*model.IdentityVersion, error) {
 
 // InsertIdentityAddress inserts an identity-address link.
 func (s *Store) InsertIdentityAddress(ctx context.Context, la *model.IdentityAddress) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertIdentityAddress(ctx, tx, la)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertIdentityAddress(ctx, tx, la, s.rebind)
 	})
 }
 
-func insertIdentityAddress(ctx context.Context, tx *sql.Tx, la *model.IdentityAddress) error {
-	_, err := tx.ExecContext(ctx, `
+func insertIdentityAddress(ctx context.Context, tx *sql.Tx, la *model.IdentityAddress, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO identity_address
 		  (link_id,identity_id,address_id,vt_from,vt_to,st_from,st_to,
 		   recorded_by,record_reason,role,is_jurisdiction_active)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`),
 		la.LinkID, la.IdentityID, la.AddressID,
 		ts(la.VtFrom), tsPtr(la.VtTo), ts(la.StFrom), tsPtr(la.StTo),
 		la.RecordedBy, la.RecordReason,
@@ -232,9 +231,9 @@ func insertIdentityAddress(ctx context.Context, tx *sql.Tx, la *model.IdentityAd
 
 // CloseIdentityAddress sets vt_to and st_to on an identity-address link.
 func (s *Store) CloseIdentityAddress(ctx context.Context, linkID string, vtTo, stTo time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE identity_address SET vt_to=?, st_to=? WHERE link_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(
+			`UPDATE identity_address SET vt_to=?, st_to=? WHERE link_id=?`),
 			ts(vtTo), ts(stTo), linkID)
 		return err
 	})
@@ -242,7 +241,7 @@ func (s *Store) CloseIdentityAddress(ctx context.Context, linkID string, vtTo, s
 
 // CurrentPrimaryAddress returns the current primary address link for an identity.
 func (s *Store) CurrentPrimaryAddress(ctx context.Context, identityID string) (*model.IdentityAddress, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT link_id,identity_id,address_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,role,is_jurisdiction_active
 		FROM identity_address
@@ -253,7 +252,7 @@ func (s *Store) CurrentPrimaryAddress(ctx context.Context, identityID string) (*
 
 // CurrentAddresses returns all current identity address links.
 func (s *Store) CurrentAddresses(ctx context.Context, identityID string) ([]*model.IdentityAddress, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT link_id,identity_id,address_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,role,is_jurisdiction_active
 		FROM identity_address
@@ -276,7 +275,7 @@ func (s *Store) CurrentAddresses(ctx context.Context, identityID string) ([]*mod
 // SecondaryAddressExists reports whether identity has a current secondary address for the given address_id.
 func (s *Store) SecondaryAddressExists(ctx context.Context, identityID, addressID string) (bool, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(*) FROM identity_address
 		WHERE identity_id=? AND address_id=? AND role='SECONDARY' AND vt_to IS NULL AND st_to IS NULL`,
 		identityID, addressID).Scan(&count)
@@ -286,7 +285,7 @@ func (s *Store) SecondaryAddressExists(ctx context.Context, identityID, addressI
 // KYCRecordExistsForJurisdiction reports whether any KYC record exists for the identity/jurisdiction pair.
 func (s *Store) KYCRecordExistsForJurisdiction(ctx context.Context, identityID, jurisdictionCode string) (bool, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(*) FROM kyc_record
 		WHERE identity_id=? AND jurisdiction_code=?`,
 		identityID, jurisdictionCode).Scan(&count)
@@ -340,12 +339,12 @@ func scanIdentityAddressRow(rows *sql.Rows) (*model.IdentityAddress, error) {
 
 // InsertIdentityRiskVersion inserts a new risk version.
 func (s *Store) InsertIdentityRiskVersion(ctx context.Context, v *model.IdentityRiskVersion) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO identity_risk_version
 			  (risk_version_id,identity_id,vt_from,vt_to,st_from,st_to,
 			   recorded_by,record_reason,risk_classification,classification_basis,review_source,chain_token)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`),
 			v.RiskVersionID, v.IdentityID,
 			ts(v.VtFrom), tsPtr(v.VtTo), ts(v.StFrom), tsPtr(v.StTo),
 			v.RecordedBy, v.RecordReason,
@@ -358,9 +357,9 @@ func (s *Store) InsertIdentityRiskVersion(ctx context.Context, v *model.Identity
 
 // CloseIdentityRiskVersion closes the current risk version.
 func (s *Store) CloseIdentityRiskVersion(ctx context.Context, riskVersionID string, stTo time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE identity_risk_version SET st_to=? WHERE risk_version_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(
+			`UPDATE identity_risk_version SET st_to=? WHERE risk_version_id=?`),
 			ts(stTo), riskVersionID)
 		return err
 	})
@@ -368,7 +367,7 @@ func (s *Store) CloseIdentityRiskVersion(ctx context.Context, riskVersionID stri
 
 // CurrentIdentityRiskVersion returns the current risk classification for an identity.
 func (s *Store) CurrentIdentityRiskVersion(ctx context.Context, identityID string) (*model.IdentityRiskVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT risk_version_id,identity_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,risk_classification,classification_basis,review_source,chain_token
 		FROM identity_risk_version
@@ -398,18 +397,18 @@ func (s *Store) CurrentIdentityRiskVersion(ctx context.Context, identityID strin
 
 // InsertKYCRecord inserts a new KYC review record.
 func (s *Store) InsertKYCRecord(ctx context.Context, r *model.KYCRecord) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertKYCRecord(ctx, tx, r)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertKYCRecord(ctx, tx, r, s.rebind)
 	})
 }
 
-func insertKYCRecord(ctx context.Context, tx *sql.Tx, r *model.KYCRecord) error {
-	_, err := tx.ExecContext(ctx, `
+func insertKYCRecord(ctx context.Context, tx *sql.Tx, r *model.KYCRecord, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO kyc_record
 		  (kyc_record_id,identity_id,jurisdiction_code,rule_set_id,review_type,
 		   trigger_event_id,initiated_at,completed_at,outcome,outcome_reason,
 		   verification_level,review_method,reviewer_id,next_review_due,notes,st_from)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		r.KYCRecordID, r.IdentityID, r.JurisdictionCode, r.RuleSetID, string(r.ReviewType),
 		nullStr(r.TriggerEventID), ts(r.InitiatedAt), tsPtr(r.CompletedAt),
 		string(r.Outcome), nullStr(r.OutcomeReason), nullStr(r.VerificationLevel),
@@ -422,11 +421,11 @@ func insertKYCRecord(ctx context.Context, tx *sql.Tx, r *model.KYCRecord) error 
 // CompleteKYCRecord updates the outcome fields when a review completes.
 func (s *Store) CompleteKYCRecord(ctx context.Context, id string, outcome model.KYCOutcome,
 	reason, level string, completedAt time.Time, nextDue *time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			UPDATE kyc_record SET outcome=?,outcome_reason=?,verification_level=?,
 			  completed_at=?,next_review_due=?
-			WHERE kyc_record_id=?`,
+			WHERE kyc_record_id=?`),
 			string(outcome), nullStr(reason), nullStr(level),
 			ts(completedAt), tsPtr(nextDue), id)
 		return err
@@ -436,7 +435,7 @@ func (s *Store) CompleteKYCRecord(ctx context.Context, id string, outcome model.
 // LatestKYCRecord returns the most recently initiated KYC record for a given
 // identity and jurisdiction.
 func (s *Store) LatestKYCRecord(ctx context.Context, identityID, jurisdictionCode string) (*model.KYCRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT kyc_record_id,identity_id,jurisdiction_code,rule_set_id,review_type,
 		  trigger_event_id,initiated_at,completed_at,outcome,outcome_reason,
 		  verification_level,review_method,reviewer_id,next_review_due,notes,st_from
@@ -475,12 +474,12 @@ func scanKYCRecord(row *sql.Row) (*model.KYCRecord, error) {
 
 // InsertKYCCheck inserts a KYC check record.
 func (s *Store) InsertKYCCheck(ctx context.Context, c *model.KYCCheck) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO kyc_check
 			  (check_id,kyc_record_id,requirement_id,check_type,provider,
 			   provider_reference,outcome,outcome_detail,performed_at,st_from)
-			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?)`),
 			c.CheckID, c.KYCRecordID, c.RequirementID, string(c.CheckType),
 			nullStr(c.Provider), nullStr(c.ProviderReference),
 			string(c.Outcome), nullStr(c.OutcomeDetail),
@@ -501,7 +500,3 @@ func boolInt(b bool) int {
 	return 0
 }
 
-func mustJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}

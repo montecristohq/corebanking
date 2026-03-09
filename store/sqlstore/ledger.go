@@ -13,18 +13,18 @@ import (
 // records atomically. Balance records are updated within the same transaction.
 // This is the core double-entry bookkeeping operation.
 func (s *Store) PostTransaction(ctx context.Context, tx *model.Transaction, entries []*model.LedgerEntry, newBalances []*model.BucketBalance) error {
-	return withTx(ctx, s.db, func(ctx context.Context, dbTx *sql.Tx) error {
-		return postTransactionTx(ctx, dbTx, tx, entries, newBalances)
+	return s.withTx(ctx, func(ctx context.Context, dbTx *sql.Tx) error {
+		return postTransactionTx(ctx, dbTx, tx, entries, newBalances, s.rebind)
 	})
 }
 
-func postTransactionTx(ctx context.Context, tx *sql.Tx, t *model.Transaction, entries []*model.LedgerEntry, newBalances []*model.BucketBalance) error {
+func postTransactionTx(ctx context.Context, tx *sql.Tx, t *model.Transaction, entries []*model.LedgerEntry, newBalances []*model.BucketBalance, rebind func(string) string) error {
 	// Insert the transaction record.
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO transaction_record
 		  (transaction_id,account_id,instruction_id,origin_type,
 		   initiated_by,initiated_at,status,settled_at,st_from)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?)`),
 		t.TransactionID, t.AccountID, nullStr(t.InstructionID),
 		string(t.OriginType), t.InitiatedBy, ts(t.InitiatedAt),
 		string(t.Status), tsPtr(t.SettledAt), ts(t.StFrom),
@@ -35,7 +35,7 @@ func postTransactionTx(ctx context.Context, tx *sql.Tx, t *model.Transaction, en
 
 	// Insert each ledger entry.
 	for _, e := range entries {
-		if err := insertLedgerEntry(ctx, tx, e); err != nil {
+		if err := insertLedgerEntry(ctx, tx, e, rebind); err != nil {
 			return fmt.Errorf("insert ledger entry: %w", err)
 		}
 	}
@@ -43,25 +43,25 @@ func postTransactionTx(ctx context.Context, tx *sql.Tx, t *model.Transaction, en
 	// Update balances (close old, insert new).
 	for _, bal := range newBalances {
 		now := ts(bal.StFrom)
-		_, err := tx.ExecContext(ctx,
-			`UPDATE bucket_balance SET st_to=? WHERE bucket_id=? AND st_to IS NULL`,
+		_, err := tx.ExecContext(ctx, rebind(
+			`UPDATE bucket_balance SET st_to=? WHERE bucket_id=? AND st_to IS NULL`),
 			now, bal.BucketID)
 		if err != nil {
 			return fmt.Errorf("close old balance: %w", err)
 		}
-		if err := insertBucketBalance(ctx, tx, bal); err != nil {
+		if err := insertBucketBalance(ctx, tx, bal, rebind); err != nil {
 			return fmt.Errorf("insert new balance: %w", err)
 		}
 	}
 	return nil
 }
 
-func insertLedgerEntry(ctx context.Context, tx *sql.Tx, e *model.LedgerEntry) error {
+func insertLedgerEntry(ctx context.Context, tx *sql.Tx, e *model.LedgerEntry, rebind func(string) string) error {
 	var businessDay sql.NullString
 	if e.BusinessDay != nil {
 		businessDay = sql.NullString{String: e.BusinessDay.Format("2006-01-02"), Valid: true}
 	}
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO ledger_entry
 		  (entry_id,bucket_id,account_id,transaction_id,entry_type,
 		   amount_minor,currency,origin_type,principal_id,
@@ -69,7 +69,7 @@ func insertLedgerEntry(ctx context.Context, tx *sql.Tx, e *model.LedgerEntry) er
 		   narrative,payment_reference,fx_conversion_id,related_entry_id,
 		   mandate_id,sweep_execution_id,is_reversed,reversal_entry_id,
 		   st_from,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		e.EntryID, e.BucketID, e.AccountID, e.TransactionID, string(e.EntryType),
 		e.AmountMinor, e.Currency, string(e.OriginType), e.PrincipalID,
 		e.BalanceBefore, e.BalanceAfter,
@@ -84,7 +84,7 @@ func insertLedgerEntry(ctx context.Context, tx *sql.Tx, e *model.LedgerEntry) er
 
 // GetLedgerEntry retrieves a single ledger entry by ID.
 func (s *Store) GetLedgerEntry(ctx context.Context, id string) (*model.LedgerEntry, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT entry_id,bucket_id,account_id,transaction_id,entry_type,
 		  amount_minor,currency,origin_type,principal_id,
 		  balance_before,balance_after,value_date,booking_datetime,business_day,
@@ -133,7 +133,7 @@ func scanLedgerEntry(row *sql.Row) (*model.LedgerEntry, error) {
 
 // BucketLedgerEntries returns ledger entries for a bucket ordered by booking_datetime.
 func (s *Store) BucketLedgerEntries(ctx context.Context, bucketID string, from, to time.Time) ([]*model.LedgerEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT entry_id,bucket_id,account_id,transaction_id,entry_type,
 		  amount_minor,currency,origin_type,principal_id,
 		  balance_before,balance_after,value_date,booking_datetime,business_day,
@@ -185,7 +185,7 @@ func (s *Store) BucketLedgerEntries(ctx context.Context, bucketID string, from, 
 
 // LastLedgerEntryForBucket retrieves the most recent ledger entry for chain linking.
 func (s *Store) LastLedgerEntryForBucket(ctx context.Context, tx *sql.Tx, bucketID string) (*model.LedgerEntry, error) {
-	row := tx.QueryRowContext(ctx, `
+	row := tx.QueryRowContext(ctx, s.rebind(`
 		SELECT entry_id,bucket_id,account_id,transaction_id,entry_type,
 		  amount_minor,currency,origin_type,principal_id,
 		  balance_before,balance_after,value_date,booking_datetime,business_day,
@@ -194,15 +194,15 @@ func (s *Store) LastLedgerEntryForBucket(ctx context.Context, tx *sql.Tx, bucket
 		  st_from,chain_token
 		FROM ledger_entry
 		WHERE bucket_id=?
-		ORDER BY booking_datetime DESC, st_from DESC LIMIT 1`, bucketID)
+		ORDER BY booking_datetime DESC, st_from DESC LIMIT 1`), bucketID)
 	return scanLedgerEntry(row)
 }
 
 // UpdateTransactionStatus updates the status of a transaction record.
 func (s *Store) UpdateTransactionStatus(ctx context.Context, txID string, status model.TransactionStatus, settledAt *time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, dbTx *sql.Tx) error {
-		_, err := dbTx.ExecContext(ctx,
-			`UPDATE transaction_record SET status=?, settled_at=? WHERE transaction_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, dbTx *sql.Tx) error {
+		_, err := dbTx.ExecContext(ctx, s.rebind(
+			`UPDATE transaction_record SET status=?, settled_at=? WHERE transaction_id=?`),
 			string(status), tsPtr(settledAt), txID)
 		return err
 	})
@@ -210,7 +210,7 @@ func (s *Store) UpdateTransactionStatus(ctx context.Context, txID string, status
 
 // GetTransaction retrieves a transaction record.
 func (s *Store) GetTransaction(ctx context.Context, id string) (*model.Transaction, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT transaction_id,account_id,instruction_id,origin_type,
 		  initiated_by,initiated_at,status,settled_at,st_from
 		FROM transaction_record WHERE transaction_id=?`, id)
@@ -239,11 +239,11 @@ func (s *Store) DailyDebitTotal(ctx context.Context, tx *sql.Tx, bucketID string
 	from := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
 	to := from.Add(24 * time.Hour)
 	var total sql.NullInt64
-	row := tx.QueryRowContext(ctx, `
+	row := tx.QueryRowContext(ctx, s.rebind(`
 		SELECT SUM(amount_minor) FROM ledger_entry
 		WHERE bucket_id=? AND entry_type='DEBIT'
 		  AND booking_datetime>=? AND booking_datetime<?
-		  AND is_reversed=0`,
+		  AND is_reversed=0`),
 		bucketID, ts(from), ts(to))
 	if err := row.Scan(&total); err != nil {
 		return 0, err
@@ -254,24 +254,24 @@ func (s *Store) DailyDebitTotal(ctx context.Context, tx *sql.Tx, bucketID string
 // AssignBusinessDay sets the business_day on all unassigned ledger entries for
 // a bucket up to and including the cut-off datetime.
 func (s *Store) AssignBusinessDay(ctx context.Context, tx *sql.Tx, bucketID, businessDay string, cutOff time.Time) error {
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, s.rebind(`
 		UPDATE ledger_entry
 		SET business_day=?
-		WHERE bucket_id=? AND business_day IS NULL AND booking_datetime<=?`,
+		WHERE bucket_id=? AND business_day IS NULL AND booking_datetime<=?`),
 		businessDay, bucketID, ts(cutOff))
 	return err
 }
 
 // DayLedgerSummary returns aggregated credit and debit totals for a bucket on a business day.
 func (s *Store) DayLedgerSummary(ctx context.Context, tx *sql.Tx, bucketID, businessDay string) (creditCount int, creditTotal int64, debitCount int, debitTotal int64, err error) {
-	row := tx.QueryRowContext(ctx, `
+	row := tx.QueryRowContext(ctx, s.rebind(`
 		SELECT
 		  COALESCE(SUM(CASE WHEN entry_type='CREDIT' THEN 1 ELSE 0 END),0),
 		  COALESCE(SUM(CASE WHEN entry_type='CREDIT' THEN amount_minor ELSE 0 END),0),
 		  COALESCE(SUM(CASE WHEN entry_type='DEBIT'  THEN 1 ELSE 0 END),0),
 		  COALESCE(SUM(CASE WHEN entry_type='DEBIT'  THEN amount_minor ELSE 0 END),0)
 		FROM ledger_entry
-		WHERE bucket_id=? AND business_day=? AND is_reversed=0`,
+		WHERE bucket_id=? AND business_day=? AND is_reversed=0`),
 		bucketID, businessDay)
 	err = row.Scan(&creditCount, &creditTotal, &debitCount, &debitTotal)
 	return
@@ -279,9 +279,9 @@ func (s *Store) DayLedgerSummary(ctx context.Context, tx *sql.Tx, bucketID, busi
 
 // MarkEntryReversed marks a ledger entry as reversed by the given reversal entry.
 func (s *Store) MarkEntryReversed(ctx context.Context, originalID, reversalID string) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE ledger_entry SET is_reversed=1, reversal_entry_id=? WHERE entry_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(
+			`UPDATE ledger_entry SET is_reversed=1, reversal_entry_id=? WHERE entry_id=?`),
 			reversalID, originalID)
 		return err
 	})

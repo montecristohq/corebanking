@@ -10,12 +10,12 @@ import (
 
 // InsertFXRateRecord inserts an immutable FX rate record.
 func (s *Store) InsertFXRateRecord(ctx context.Context, r *model.FXRateRecord) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO fx_rate_record
 			  (rate_id,base_currency,quote_currency,mid_rate,buy_rate,sell_rate,
 			   spread_bps,source,source_reference,valid_from,valid_to,created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`),
 			r.RateID, r.BaseCurrency, r.QuoteCurrency,
 			r.MidRate, r.BuyRate, r.SellRate, r.SpreadBps,
 			string(r.Source), nullStr(r.SourceReference),
@@ -28,7 +28,7 @@ func (s *Store) InsertFXRateRecord(ctx context.Context, r *model.FXRateRecord) e
 // BestFXRate returns the most recently created rate record for a currency pair
 // valid at the given timestamp.
 func (s *Store) BestFXRate(ctx context.Context, base, quote string, at model.ID) (*model.FXRateRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT rate_id,base_currency,quote_currency,mid_rate,buy_rate,sell_rate,
 		  spread_bps,source,source_reference,valid_from,valid_to,created_at
 		FROM fx_rate_record
@@ -61,12 +61,12 @@ func scanFXRate(row *sql.Row) (*model.FXRateRecord, error) {
 
 // InsertFXConversionRequest inserts a new FX conversion request.
 func (s *Store) InsertFXConversionRequest(ctx context.Context, req *model.FXConversionRequest) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertFXConversionRequest(ctx, tx, req)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertFXConversionRequest(ctx, tx, req, s.rebind)
 	})
 }
 
-func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXConversionRequest) error {
+func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXConversionRequest, rebind func(string) string) error {
 	var quotedMid, quotedSpread, appliedRate sql.NullFloat64
 	if req.QuotedMidRate != nil {
 		quotedMid = sql.NullFloat64{Float64: *req.QuotedMidRate, Valid: true}
@@ -77,7 +77,7 @@ func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXCon
 	if req.AppliedRate != nil {
 		appliedRate = sql.NullFloat64{Float64: *req.AppliedRate, Valid: true}
 	}
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO fx_conversion_request
 		  (request_id,account_id,triggering_instruction,instruction_type,
 		   source_bucket_id,target_bucket_id,source_currency,target_currency,
@@ -88,7 +88,7 @@ func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXCon
 		   quote_presented_at,quote_accepted_at,quote_rejected_at,quote_expired_at,
 		   executed_at,provider_reference,debit_entry_id,credit_entry_id,fee_entry_id,
 		   st_from)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		req.RequestID, req.AccountID, req.TriggeringInstruction, string(req.InstructionType),
 		req.SourceBucketID, req.TargetBucketID,
 		req.SourceCurrency, req.TargetCurrency,
@@ -108,13 +108,13 @@ func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXCon
 
 // UpdateFXConversionStatus updates the status and execution fields of an FX request.
 func (s *Store) UpdateFXConversionStatus(ctx context.Context, req *model.FXConversionRequest) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			UPDATE fx_conversion_request SET
 			  status=?,applied_rate=?,source_amount_minor=?,target_amount_minor=?,
 			  fee_amount_minor=?,debit_entry_id=?,credit_entry_id=?,fee_entry_id=?,
 			  executed_at=?,quote_accepted_at=?,quote_rejected_at=?
-			WHERE request_id=?`,
+			WHERE request_id=?`),
 			string(req.Status),
 			nullFloat64(req.AppliedRate),
 			nullInt(req.SourceAmountMinor), nullInt(req.TargetAmountMinor),
@@ -129,7 +129,7 @@ func (s *Store) UpdateFXConversionStatus(ctx context.Context, req *model.FXConve
 
 // GetFXConversionRequest retrieves an FX conversion request by ID.
 func (s *Store) GetFXConversionRequest(ctx context.Context, id string) (*model.FXConversionRequest, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT request_id,account_id,triggering_instruction,instruction_type,
 		  source_bucket_id,target_bucket_id,source_currency,target_currency,
 		  fixed_side,fixed_amount_minor,fx_process,status,

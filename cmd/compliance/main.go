@@ -16,7 +16,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	bank, err := corebanking.Open(":memory:")
+	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
 	if err != nil {
 		log.Fatal(err)
 	}

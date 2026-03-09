@@ -19,7 +19,7 @@ func main() {
 	ctx := context.Background()
 
 	// Open an in-memory bank for the demo.
-	bank, err := corebanking.Open(":memory:",
+	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"),
 		corebanking.WithMaxBuckets(10),
 		corebanking.WithEventSink(func(evt any) {
 			if e, ok := evt.(model.DomainEvent); ok {

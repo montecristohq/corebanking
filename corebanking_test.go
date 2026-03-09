@@ -25,7 +25,7 @@ func money(amount int64, code string) finance.Money {
 // testBank opens an in-memory bank for testing.
 func testBank(t *testing.T) corebanking.Bank {
 	t.Helper()
-	b, err := corebanking.Open(":memory:")
+	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
 	if err != nil {
 		t.Fatal("open bank:", err)
 	}
@@ -69,7 +69,7 @@ func seed(t *testing.T, b corebanking.Bank, currency string) (identityID, accoun
 
 func Example_openAccount() {
 	ctx := context.Background()
-	bank, err := corebanking.Open(":memory:")
+	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
 	if err != nil {
 		panic(err)
 	}
@@ -104,7 +104,7 @@ func Example_openAccount() {
 
 func Example_postTransfer() {
 	ctx := context.Background()
-	bank, err := corebanking.Open(":memory:")
+	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
 	if err != nil {
 		panic(err)
 	}
@@ -340,7 +340,7 @@ func TestCreateBucket_TraitValidation(t *testing.T) {
 }
 
 func TestCreateBucket_MaxBucketsLimit(t *testing.T) {
-	b, err := corebanking.Open(":memory:", corebanking.WithMaxBuckets(2))
+	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"), corebanking.WithMaxBuckets(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestReverseEntry(t *testing.T) {
 
 func TestEventSink(t *testing.T) {
 	var events []model.DomainEvent
-	b, err := corebanking.Open(":memory:", corebanking.WithEventSink(func(evt any) {
+	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"), corebanking.WithEventSink(func(evt any) {
 		if e, ok := evt.(model.DomainEvent); ok {
 			events = append(events, e)
 		}

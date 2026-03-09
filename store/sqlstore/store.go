@@ -1,22 +1,36 @@
 // Package sqlstore provides a database/sql implementation of the core banking
-// store. It is written against SQLite-compatible SQL but the interface is
-// database-agnostic; any driver that supports database/sql can be used.
+// store. It is written against standard SQL with ? placeholders; the rebind
+// helper converts them to $N for PostgreSQL. Any driver that supports
+// database/sql can be used.
 package sqlstore
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // register "sqlite" driver
 )
 
+// Dialect identifies the database management system backing the Store.
+type Dialect string
+
+const (
+	DialectSQLite   Dialect = "sqlite"
+	DialectPostgres Dialect = "postgres"
+)
+
 // Store is the top-level database store. All service operations interact with
-// the database through this type. It holds a connection pool and the chain
-// manager for signing version records.
+// the database through this type. It holds a connection pool, the SQL dialect,
+// and a cache of prepared statements for read queries.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	dialect Dialect
+	mu      sync.RWMutex
+	stmts   map[string]*sql.Stmt
 }
 
 // Open opens an existing SQLite database and verifies the schema is present.
@@ -33,42 +47,128 @@ func Open(dsn string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
+	s := &Store{db: db, dialect: DialectSQLite, stmts: make(map[string]*sql.Stmt)}
 	if dsn == ":memory:" {
 		// In-memory: initialise schema automatically (test/development convenience).
-		if err := applySchema(db); err != nil {
+		if err := s.applySchema(); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("sqlstore: apply schema: %w", err)
 		}
 	} else {
 		// File-backed database: schema must have been applied externally.
-		if err := verifySchema(db); err != nil {
+		if err := s.verifySchema(); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
 // OpenPostgres opens a PostgreSQL database and verifies the schema is present.
 // The schema must already exist (apply iac/dm/postgres/schema.sql first).
 // The caller is responsible for importing the appropriate driver (e.g. github.com/lib/pq).
 func OpenPostgres(db *sql.DB) (*Store, error) {
-	if err := verifySchema(db); err != nil {
+	s := &Store{db: db, dialect: DialectPostgres, stmts: make(map[string]*sql.Stmt)}
+	if err := s.verifySchema(); err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
-// Close closes the underlying database connection pool.
-func (s *Store) Close() error { return s.db.Close() }
+// Close closes all cached prepared statements and the underlying connection pool.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	for _, stmt := range s.stmts {
+		stmt.Close()
+	}
+	s.stmts = nil
+	s.mu.Unlock()
+	return s.db.Close()
+}
 
 // DB returns the underlying *sql.DB for advanced use cases.
 func (s *Store) DB() *sql.DB { return s.db }
 
-// applySchema executes the full DDL against the database.
+// Dialect returns the SQL dialect in use.
+func (s *Store) Dialect() Dialect { return s.dialect }
+
+// rebind converts ? placeholders to the dialect-appropriate form.
+// SQLite uses ? unchanged; PostgreSQL uses $1, $2, ...
+func (s *Store) rebind(query string) string {
+	if s.dialect == DialectSQLite {
+		return query
+	}
+	return rebindPostgres(query)
+}
+
+// rebindPostgres replaces each ? placeholder with $N for PostgreSQL.
+func rebindPostgres(query string) string {
+	var b strings.Builder
+	n := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
+// prepare returns a cached *sql.Stmt for the given ?-placeholder query.
+// The statement is prepared once per unique query string and reused thereafter.
+// Double-checked locking ensures at most one preparation per query.
+func (s *Store) prepare(ctx context.Context, query string) (*sql.Stmt, error) {
+	s.mu.RLock()
+	stmt, ok := s.stmts[query]
+	s.mu.RUnlock()
+	if ok {
+		return stmt, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stmt, ok = s.stmts[query]; ok {
+		return stmt, nil
+	}
+	stmt, err := s.db.PrepareContext(ctx, s.rebind(query))
+	if err != nil {
+		return nil, fmt.Errorf("sqlstore: prepare: %w", err)
+	}
+	s.stmts[query] = stmt
+	return stmt, nil
+}
+
+// queryRow executes a parameterised SELECT using a cached prepared statement,
+// falling back to a direct query if statement preparation fails.
+func (s *Store) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	stmt, err := s.prepare(ctx, query)
+	if err != nil {
+		return s.db.QueryRowContext(ctx, s.rebind(query), args...)
+	}
+	return stmt.QueryRowContext(ctx, args...)
+}
+
+// query executes a parameterised SELECT returning multiple rows using a cached
+// prepared statement, falling back to a direct query on preparation failure.
+func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	stmt, err := s.prepare(ctx, query)
+	if err != nil {
+		return s.db.QueryContext(ctx, s.rebind(query), args...)
+	}
+	return stmt.QueryContext(ctx, args...)
+}
+
+// applySchema executes the complete DDL against the database.
 // Used only for in-memory databases; production databases use external DDL scripts.
-func applySchema(db *sql.DB) error {
-	_, err := db.Exec(schema)
+func (s *Store) applySchema() error {
+	if s.dialect == DialectSQLite {
+		if _, err := s.db.Exec(schemaSQLitePragmas); err != nil {
+			return err
+		}
+	}
+	_, err := s.db.Exec(schemaCommon)
 	return err
 }
 
@@ -92,18 +192,17 @@ var requiredTables = []string{
 
 // verifySchema checks that required tables exist in the database.
 // Returns an error naming the first missing table.
-func verifySchema(db *sql.DB) error {
+func (s *Store) verifySchema() error {
+	var query string
+	if s.dialect == DialectSQLite {
+		query = `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`
+	} else {
+		query = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name=$1`
+	}
 	for _, tbl := range requiredTables {
-		row := db.QueryRow(
-			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl)
 		var n int
-		if err := row.Scan(&n); err != nil {
-			// Try PostgreSQL information_schema fallback.
-			row2 := db.QueryRow(
-				`SELECT COUNT(*) FROM information_schema.tables WHERE table_name=$1`, tbl)
-			if err2 := row2.Scan(&n); err2 != nil {
-				return fmt.Errorf("sqlstore: cannot verify schema: %w", err)
-			}
+		if err := s.db.QueryRow(query, tbl).Scan(&n); err != nil {
+			return fmt.Errorf("sqlstore: cannot verify schema: %w", err)
 		}
 		if n == 0 {
 			return fmt.Errorf("sqlstore: required table %q not found; "+
@@ -117,8 +216,8 @@ func verifySchema(db *sql.DB) error {
 // If fn returns an error the transaction is rolled back; otherwise it is committed.
 // The context (with any deadline already set by the caller) is propagated to all
 // database calls.
-func withTx(ctx context.Context, db *sql.DB, fn func(context.Context, *sql.Tx) error) error {
-	tx, err := db.BeginTx(ctx, nil)
+func (s *Store) withTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -168,14 +267,6 @@ func nullInt(p *int64) sql.NullInt64 {
 		return sql.NullInt64{}
 	}
 	return sql.NullInt64{Int64: *p, Valid: true}
-}
-
-// nullStr converts a string pointer to sql.NullString.
-func nullStrPtr(p *string) sql.NullString {
-	if p == nil {
-		return sql.NullString{}
-	}
-	return sql.NullString{String: *p, Valid: true}
 }
 
 // nullStr converts an empty string to a sql.NullString (null when "").

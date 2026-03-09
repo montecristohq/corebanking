@@ -14,16 +14,16 @@ import (
 
 // InsertBucketRuleSet inserts an immutable rule set record.
 func (s *Store) InsertBucketRuleSet(ctx context.Context, rs *model.BucketRuleSet) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertBucketRuleSet(ctx, tx, rs)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertBucketRuleSet(ctx, tx, rs, s.rebind)
 	})
 }
 
-func insertBucketRuleSet(ctx context.Context, tx *sql.Tx, rs *model.BucketRuleSet) error {
+func insertBucketRuleSet(ctx context.Context, tx *sql.Tx, rs *model.BucketRuleSet, rebind func(string) string) error {
 	debitOrigins, _ := json.Marshal(rs.AllowedDebitOrigins)
 	creditOrigins, _ := json.Marshal(rs.AllowedCreditOrigins)
 	partialJSON, _ := json.Marshal(rs.PartialWithdrawalConfig)
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO bucket_rule_set
 		  (rule_set_id,created_at,created_by,description,
 		   min_balance,max_balance,min_transaction_debit,max_transaction_debit,
@@ -34,7 +34,7 @@ func insertBucketRuleSet(ctx context.Context, tx *sql.Tx, rs *model.BucketRuleSe
 		   investment_window_open,investment_window_close,
 		   escrow_purpose,escrow_release_condition,
 		   requires_owner_auth,cooling_off_hours)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		rs.RuleSetID, ts(rs.CreatedAt), rs.CreatedBy, rs.Description,
 		nullInt(rs.MinBalance), nullInt(rs.MaxBalance),
 		nullInt(rs.MinTransactionDebit), nullInt(rs.MaxTransactionDebit),
@@ -53,7 +53,7 @@ func insertBucketRuleSet(ctx context.Context, tx *sql.Tx, rs *model.BucketRuleSe
 
 // GetBucketRuleSet retrieves a rule set by ID.
 func (s *Store) GetBucketRuleSet(ctx context.Context, id string) (*model.BucketRuleSet, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT rule_set_id,created_at,created_by,description,
 		  min_balance,max_balance,min_transaction_debit,max_transaction_debit,
 		  min_transaction_credit,max_transaction_credit,
@@ -143,37 +143,37 @@ func scanBucketRuleSet(row *sql.Row) (*model.BucketRuleSet, error) {
 
 // InsertBucket inserts a bucket definition and its first version atomically.
 func (s *Store) InsertBucket(ctx context.Context, def *model.BucketDefinition, ver *model.BucketVersion, bal *model.BucketBalance) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		if err := insertBucketDef(ctx, tx, def); err != nil {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := insertBucketDef(ctx, tx, def, s.rebind); err != nil {
 			return err
 		}
-		if err := insertBucketVersion(ctx, tx, ver); err != nil {
+		if err := insertBucketVersion(ctx, tx, ver, s.rebind); err != nil {
 			return err
 		}
-		return insertBucketBalance(ctx, tx, bal)
+		return insertBucketBalance(ctx, tx, bal, s.rebind)
 	})
 }
 
-func insertBucketDef(ctx context.Context, tx *sql.Tx, def *model.BucketDefinition) error {
-	_, err := tx.ExecContext(ctx, `
+func insertBucketDef(ctx context.Context, tx *sql.Tx, def *model.BucketDefinition, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO bucket_definition
 		  (bucket_id,account_id,currency,is_default,opened_at,created_at,created_by)
-		VALUES (?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?)`),
 		def.BucketID, def.AccountID, def.Currency, boolInt(def.IsDefault),
 		ts(def.OpenedAt), ts(def.CreatedAt), def.CreatedBy,
 	)
 	return err
 }
 
-func insertBucketVersion(ctx context.Context, tx *sql.Tx, v *model.BucketVersion) error {
+func insertBucketVersion(ctx context.Context, tx *sql.Tx, v *model.BucketVersion, rebind func(string) string) error {
 	traits, _ := json.Marshal(v.TypeTraits)
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO bucket_version
 		  (version_id,bucket_id,vt_from,vt_to,st_from,st_to,
 		   recorded_by,record_reason,bucket_name,bucket_status,
 		   type_traits_json,rule_set_id,interest_structure_id,
 		   fee_schedule_id,overdraft_config_id,display_order,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		v.VersionID, v.BucketID,
 		ts(v.VtFrom), tsPtr(v.VtTo), ts(v.StFrom), tsPtr(v.StTo),
 		v.RecordedBy, v.RecordReason,
@@ -185,13 +185,13 @@ func insertBucketVersion(ctx context.Context, tx *sql.Tx, v *model.BucketVersion
 	return err
 }
 
-func insertBucketBalance(ctx context.Context, tx *sql.Tx, b *model.BucketBalance) error {
-	_, err := tx.ExecContext(ctx, `
+func insertBucketBalance(ctx context.Context, tx *sql.Tx, b *model.BucketBalance, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO bucket_balance
 		  (balance_id,bucket_id,account_id,st_from,st_to,
 		   current_balance,available_balance,reserved_amount,
 		   accrued_interest,accrued_fees,currency)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`),
 		b.BalanceID, b.BucketID, b.AccountID,
 		ts(b.StFrom), tsPtr(b.StTo),
 		b.CurrentBalance, b.AvailableBalance, b.ReservedAmount,
@@ -202,7 +202,7 @@ func insertBucketBalance(ctx context.Context, tx *sql.Tx, b *model.BucketBalance
 
 // GetBucketDefinition retrieves a bucket definition by ID.
 func (s *Store) GetBucketDefinition(ctx context.Context, id string) (*model.BucketDefinition, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT bucket_id,account_id,currency,is_default,opened_at,created_at,created_by
 		FROM bucket_definition WHERE bucket_id=?`, id)
 	var def model.BucketDefinition
@@ -223,7 +223,7 @@ func (s *Store) GetBucketDefinition(ctx context.Context, id string) (*model.Buck
 
 // AccountBuckets returns all bucket definitions for an account.
 func (s *Store) AccountBuckets(ctx context.Context, accountID string) ([]*model.BucketDefinition, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT bucket_id,account_id,currency,is_default,opened_at,created_at,created_by
 		FROM bucket_definition WHERE account_id=?`, accountID)
 	if err != nil {
@@ -249,7 +249,7 @@ func (s *Store) AccountBuckets(ctx context.Context, accountID string) ([]*model.
 
 // CurrentBucketVersion returns the current bi-temporal bucket version.
 func (s *Store) CurrentBucketVersion(ctx context.Context, bucketID string) (*model.BucketVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT version_id,bucket_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,bucket_name,bucket_status,
 		  type_traits_json,rule_set_id,interest_structure_id,
@@ -262,7 +262,7 @@ func (s *Store) CurrentBucketVersion(ctx context.Context, bucketID string) (*mod
 
 // LastBucketVersion returns the most recent bucket version (for prior chain token).
 func (s *Store) LastBucketVersion(ctx context.Context, bucketID string) (*model.BucketVersion, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT version_id,bucket_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,bucket_name,bucket_status,
 		  type_traits_json,rule_set_id,interest_structure_id,
@@ -304,16 +304,16 @@ func scanBucketVersion(row *sql.Row) (*model.BucketVersion, error) {
 
 // InsertBucketVersion inserts a new bucket version.
 func (s *Store) InsertBucketVersion(ctx context.Context, v *model.BucketVersion) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertBucketVersion(ctx, tx, v)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertBucketVersion(ctx, tx, v, s.rebind)
 	})
 }
 
 // CloseBucketVersion closes a bucket version (sets vt_to and st_to).
 func (s *Store) CloseBucketVersion(ctx context.Context, versionID string, vtTo, stTo time.Time) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE bucket_version SET vt_to=?, st_to=? WHERE version_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(
+			`UPDATE bucket_version SET vt_to=?, st_to=? WHERE version_id=?`),
 			ts(vtTo), ts(stTo), versionID)
 		return err
 	})
@@ -323,7 +323,7 @@ func (s *Store) CloseBucketVersion(ctx context.Context, versionID string, vtTo, 
 
 // CurrentBucketBalance returns the current bucket balance (st_to IS NULL).
 func (s *Store) CurrentBucketBalance(ctx context.Context, bucketID string) (*model.BucketBalance, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT balance_id,bucket_id,account_id,st_from,st_to,
 		  current_balance,available_balance,reserved_amount,
 		  accrued_interest,accrued_fees,currency
@@ -358,18 +358,18 @@ func scanBucketBalance(row *sql.Row) (*model.BucketBalance, error) {
 func (s *Store) UpdateBucketBalance(ctx context.Context, tx *sql.Tx, newBalance *model.BucketBalance) error {
 	now := ts(newBalance.StFrom)
 	// Close current record.
-	_, err := tx.ExecContext(ctx,
-		`UPDATE bucket_balance SET st_to=? WHERE bucket_id=? AND st_to IS NULL`,
+	_, err := tx.ExecContext(ctx, s.rebind(
+		`UPDATE bucket_balance SET st_to=? WHERE bucket_id=? AND st_to IS NULL`),
 		now, newBalance.BucketID)
 	if err != nil {
 		return err
 	}
-	return insertBucketBalance(ctx, tx, newBalance)
+	return insertBucketBalance(ctx, tx, newBalance, s.rebind)
 }
 
 // AccountBucketBalances returns the current balances for all buckets on an account.
 func (s *Store) AccountBucketBalances(ctx context.Context, accountID string) ([]*model.BucketBalance, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT balance_id,bucket_id,account_id,st_from,st_to,
 		  current_balance,available_balance,reserved_amount,
 		  accrued_interest,accrued_fees,currency
@@ -401,18 +401,18 @@ func (s *Store) AccountBucketBalances(ctx context.Context, accountID string) ([]
 
 // InsertInterestStructure inserts an interest structure record.
 func (s *Store) InsertInterestStructure(ctx context.Context, is *model.InterestStructure) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		tiers, _ := json.Marshal(is.Tiers)
 		var marginBps sql.NullFloat64
 		if is.MarginBps != nil {
 			marginBps = sql.NullFloat64{Float64: *is.MarginBps, Valid: true}
 		}
-		_, err := tx.ExecContext(ctx, `
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO interest_structure
 			  (structure_id,created_at,created_by,description,structure_type,
 			   tiers_json,accrual_basis,payment_frequency,payment_bucket_id,
 			   compounding,rate_type,base_rate_ref,margin_bps,effective_from,effective_to)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 			is.StructureID, ts(is.CreatedAt), is.CreatedBy, is.Description,
 			string(is.StructureType), string(tiers), string(is.AccrualBasis),
 			string(is.PaymentFrequency), nullStr(is.PaymentBucketID),
@@ -426,7 +426,7 @@ func (s *Store) InsertInterestStructure(ctx context.Context, is *model.InterestS
 
 // GetInterestStructure retrieves an interest structure by ID.
 func (s *Store) GetInterestStructure(ctx context.Context, id string) (*model.InterestStructure, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT structure_id,created_at,created_by,description,structure_type,
 		  tiers_json,accrual_basis,payment_frequency,payment_bucket_id,
 		  compounding,rate_type,base_rate_ref,margin_bps,effective_from,effective_to
@@ -462,14 +462,14 @@ func (s *Store) GetInterestStructure(ctx context.Context, id string) (*model.Int
 
 // InsertOverdraftConfig inserts an overdraft configuration record.
 func (s *Store) InsertOverdraftConfig(ctx context.Context, oc *model.OverdraftConfig) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO overdraft_config
 			  (config_id,created_at,created_by,description,
 			   authorised_limit,buffer_amount,unauthorised_threshold,grace_period_hours,
 			   authorised_interest_id,unauthorised_interest_id,
 			   requires_credit_check,credit_check_reference,annual_review_date)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 			oc.ConfigID, ts(oc.CreatedAt), oc.CreatedBy, oc.Description,
 			oc.AuthorisedLimit, oc.BufferAmount, oc.UnauthorisedThreshold, oc.GracePeriodHours,
 			nullStr(oc.AuthorisedInterestID), nullStr(oc.UnauthorisedInterestID),
@@ -482,7 +482,7 @@ func (s *Store) InsertOverdraftConfig(ctx context.Context, oc *model.OverdraftCo
 
 // GetOverdraftConfig retrieves an overdraft configuration by ID.
 func (s *Store) GetOverdraftConfig(ctx context.Context, id string) (*model.OverdraftConfig, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT config_id,created_at,created_by,description,
 		  authorised_limit,buffer_amount,unauthorised_threshold,grace_period_hours,
 		  authorised_interest_id,unauthorised_interest_id,
@@ -514,19 +514,19 @@ func (s *Store) GetOverdraftConfig(ctx context.Context, id string) (*model.Overd
 
 // InsertDailyBalanceSnapshot inserts an immutable EoD snapshot.
 func (s *Store) InsertDailyBalanceSnapshot(ctx context.Context, snap *model.DailyBalanceSnapshot) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertSnapshot(ctx, tx, snap)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertSnapshot(ctx, tx, snap, s.rebind)
 	})
 }
 
-func insertSnapshot(ctx context.Context, tx *sql.Tx, snap *model.DailyBalanceSnapshot) error {
-	_, err := tx.ExecContext(ctx, `
+func insertSnapshot(ctx context.Context, tx *sql.Tx, snap *model.DailyBalanceSnapshot, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO daily_balance_snapshot
 		  (snapshot_id,bucket_id,account_id,business_day,eod_config_id,cut_off_datetime,
 		   opening_balance,closing_balance,credit_count,credit_total,debit_count,debit_total,
 		   accrued_interest,accrued_fee,currency,produced_at,produced_by,
 		   is_corrected,correction_of,st_from)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		snap.SnapshotID, snap.BucketID, snap.AccountID,
 		snap.BusinessDay.Format("2006-01-02"), snap.EoDConfigID, ts(snap.CutOffDatetime),
 		snap.OpeningBalance, snap.ClosingBalance,
@@ -540,7 +540,7 @@ func insertSnapshot(ctx context.Context, tx *sql.Tx, snap *model.DailyBalanceSna
 
 // SnapshotForDay returns the latest (possibly corrected) snapshot for a bucket on a day.
 func (s *Store) SnapshotForDay(ctx context.Context, bucketID string, day time.Time) (*model.DailyBalanceSnapshot, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT snapshot_id,bucket_id,account_id,business_day,eod_config_id,cut_off_datetime,
 		  opening_balance,closing_balance,credit_count,credit_total,debit_count,debit_total,
 		  accrued_interest,accrued_fee,currency,produced_at,produced_by,

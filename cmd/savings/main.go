@@ -18,7 +18,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	bank, err := corebanking.Open(":memory:", corebanking.WithMaxBuckets(20))
+	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"), corebanking.WithMaxBuckets(20))
 	if err != nil {
 		log.Fatal(err)
 	}

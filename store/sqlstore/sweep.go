@@ -11,12 +11,12 @@ import (
 
 // InsertSweepRuleDefinition inserts a sweep rule definition record.
 func (s *Store) InsertSweepRuleDefinition(ctx context.Context, r *model.SweepRuleDefinition) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		return insertSweepRule(ctx, tx, r)
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertSweepRule(ctx, tx, r, s.rebind)
 	})
 }
 
-func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefinition) error {
+func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefinition, rebind func(string) string) error {
 	var triggerStr, amountTypeStr sql.NullString
 	if r.Trigger != nil {
 		triggerStr = sql.NullString{String: string(*r.Trigger), Valid: true}
@@ -29,7 +29,7 @@ func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefiniti
 	if r.FXProcess != nil {
 		fxProcess = sql.NullString{String: string(*r.FXProcess), Valid: true}
 	}
-	_, err := tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO sweep_rule_definition
 		  (rule_id,account_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		   rule_name,rule_type,is_active,priority,
@@ -37,7 +37,7 @@ func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefiniti
 		   fixed_amount_minor,threshold_amount_minor,target_balance_minor,
 		   schedule,fx_process,policy_id,policy_parameters_json,
 		   max_single_sweep_minor,min_single_sweep_minor)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		r.RuleID, r.AccountID,
 		ts(r.VtFrom), tsPtr(r.VtTo), ts(r.StFrom), tsPtr(r.StTo),
 		r.RecordedBy, r.RecordReason,
@@ -53,11 +53,9 @@ func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefiniti
 
 // CloseSweepRuleDefinition closes the sweep rule (sets vt_to and st_to).
 func (s *Store) CloseSweepRuleDefinition(ctx context.Context, ruleID string, vtTo, stTo model.ID) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
-		now := vtTo // reuse the same timestamp
-		_ = now
-		_, err := tx.ExecContext(ctx,
-			`UPDATE sweep_rule_definition SET vt_to=?, st_to=?, is_active=0 WHERE rule_id=?`,
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(
+			`UPDATE sweep_rule_definition SET vt_to=?, st_to=?, is_active=0 WHERE rule_id=?`),
 			vtTo, stTo, ruleID)
 		return err
 	})
@@ -65,7 +63,7 @@ func (s *Store) CloseSweepRuleDefinition(ctx context.Context, ruleID string, vtT
 
 // ActiveSweepRules returns all active sweep rules for an account.
 func (s *Store) ActiveSweepRules(ctx context.Context, accountID string) ([]*model.SweepRuleDefinition, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT rule_id,account_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  rule_name,rule_type,is_active,priority,
 		  source_bucket_id,target_bucket_id,trigger,amount_type,
@@ -143,16 +141,16 @@ func scanSweepRule(rows *sql.Rows) (*model.SweepRuleDefinition, error) {
 
 // InsertSweepExecution inserts an immutable sweep execution record.
 func (s *Store) InsertSweepExecution(ctx context.Context, e *model.SweepExecution) error {
-	return withTx(ctx, s.db, func(ctx context.Context, tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		ctxJSON, _ := json.Marshal(e.TriggerContext)
-		_, err := tx.ExecContext(ctx, `
+		_, err := tx.ExecContext(ctx, s.rebind(`
 			INSERT INTO sweep_execution
 			  (execution_id,rule_id,rule_vt_from,account_id,
 			   source_bucket_id,target_bucket_id,trigger_type,trigger_context_json,
 			   policy_id,policy_rationale,sweep_amount_minor,source_currency,target_currency,
 			   fx_conversion_id,debit_entry_id,credit_entry_id,
 			   executed_at,business_day,status,skip_reason,failure_reason,st_from)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 			e.ExecutionID, e.RuleID, ts(e.RuleVtFrom), e.AccountID,
 			e.SourceBucketID, e.TargetBucketID,
 			string(e.TriggerType), string(ctxJSON),
@@ -169,7 +167,7 @@ func (s *Store) InsertSweepExecution(ctx context.Context, e *model.SweepExecutio
 
 // SweepExecutionsForAccount returns sweep execution history for an account.
 func (s *Store) SweepExecutionsForAccount(ctx context.Context, accountID string) ([]*model.SweepExecution, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT execution_id,rule_id,rule_vt_from,account_id,
 		  source_bucket_id,target_bucket_id,trigger_type,trigger_context_json,
 		  policy_id,policy_rationale,sweep_amount_minor,source_currency,target_currency,
