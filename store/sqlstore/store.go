@@ -6,8 +6,6 @@ package sqlstore
 import (
 	"errors"
 
-	_ "modernc.org/sqlite" // register "sqlite" driver
-
 	"gitlab.com/possumco/dbstore"
 )
 

@@ -14,8 +14,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 gitlab.com/possumco/chainhash v0.2.0 h1:jLFbOGt8QwjswrD0X0y6OYqNrazdoYfxrZC92l/Itfk=
 gitlab.com/possumco/chainhash v0.2.0/go.mod h1:mBtUKI1ecfP0Tk0/mZRLW3m8pj5aavLJEcROyhRu9e0=
-gitlab.com/possumco/dbstore v0.1.0 h1:EblTZ60lEjxn4QuMhfTfKcUlJex09lJnGwCHiT4+28g=
-gitlab.com/possumco/dbstore v0.1.0/go.mod h1:665PI+o1+llJRpXsZ9gtRu7j3y1QUNhRXUav3tszwdI=
+gitlab.com/possumco/dbstore v0.1.1 h1:mBn/KxEO01uMfLfroyjxB2w9qylRmeZ44rghww/H8kM=
+gitlab.com/possumco/dbstore v0.1.1/go.mod h1:0rwFfpynCJ1XZ4jd2eJ6Uud7a/Mx46g3WR8k6g23OBM=
 gitlab.com/possumco/finance v0.3.1 h1:Q/o3HQDyK9hA1mXOyHsYeLaCZxLBeCidqErRnGhzQKc=
 gitlab.com/possumco/finance v0.3.1/go.mod h1:OJP7yUF/vG/S3bWUb9MCHYWhP+lrKwqxsFXfqlGjfeI=
 gitlab.com/possumco/timer v0.1.1 h1:Po8KBs7Kt3meM+mT4SHl8RNREEkDc3tHjruscfyvQ0g=
