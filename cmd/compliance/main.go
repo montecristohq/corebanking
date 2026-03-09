@@ -19,11 +19,8 @@ import (
 func main() {
 	ctx := context.Background()
 
-	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas), dbstore.WithSchema(sqlstore.Schema))
 	if err != nil {
-		log.Fatal(err)
-	}
-	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
 		log.Fatal(err)
 	}
 	bank, err := corebanking.Open(st)
@@ -113,13 +110,13 @@ func main() {
 	fmt.Println("Sanctions check recorded: PASS")
 
 	_, err = bank.KYC().RecordCheck(ctx, service.RecordKYCCheckRequest{
-		KYCRecordID:  gbKYC.KYCRecordID,
+		KYCRecordID:   gbKYC.KYCRecordID,
 		RequirementID: model.NewID(),
-		CheckType:    model.ReqPEPScreen,
-		Provider:     "WorldCheck",
-		Outcome:      model.CheckPass,
+		CheckType:     model.ReqPEPScreen,
+		Provider:      "WorldCheck",
+		Outcome:       model.CheckPass,
 		OutcomeDetail: "No PEP matches",
-		PerformedAt:  ptrTime(time.Now().UTC()),
+		PerformedAt:   ptrTime(time.Now().UTC()),
 	})
 	if err != nil {
 		log.Fatal("record PEP check:", err)

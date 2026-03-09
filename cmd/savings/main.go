@@ -20,13 +20,11 @@ import (
 func main() {
 	ctx := context.Background()
 
-	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas), dbstore.WithSchema(sqlstore.Schema))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
-		log.Fatal(err)
-	}
+
 	bank, err := corebanking.Open(st, corebanking.WithMaxBuckets(20))
 	if err != nil {
 		log.Fatal(err)
@@ -182,10 +180,10 @@ func main() {
 	// ─── 4. FX bucket (USD savings) ───────────────────────────────────────
 
 	fxBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID:  accountID,
-		Currency:   "USD",
-		BucketName: "USD Savings",
-		TypeTraits: []model.BucketTypeTrait{model.TraitSavings, model.TraitForeignCurrency},
+		AccountID:     accountID,
+		Currency:      "USD",
+		BucketName:    "USD Savings",
+		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings, model.TraitForeignCurrency},
 		DisplayOrder:  3,
 		PrincipalID:   principal,
 		CorrelationID: correlation,
@@ -222,9 +220,9 @@ func main() {
 		TargetBucketID:        fxBucket.BucketID,
 		SourceCurrency:        "GBP",
 		TargetCurrency:        "USD",
-		FixedSide:   model.FixedSideSource,
-		FixedAmount: finance.New(5_000_00, gbp), // £5,000.00
-		FXProcess:   model.FXProcessInternal,
+		FixedSide:             model.FixedSideSource,
+		FixedAmount:           finance.New(5_000_00, gbp), // £5,000.00
+		FXProcess:             model.FXProcessInternal,
 	})
 	if err != nil {
 		log.Fatal("create conversion:", err)

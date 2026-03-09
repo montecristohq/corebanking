@@ -21,13 +21,11 @@ func main() {
 	ctx := context.Background()
 
 	// Open an in-memory bank for the demo.
-	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas), dbstore.WithSchema(sqlstore.Schema))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
-		log.Fatal(err)
-	}
+
 	bank, err := corebanking.Open(st,
 		corebanking.WithMaxBuckets(10),
 		corebanking.WithEventSink(func(evt any) {
