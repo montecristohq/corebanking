@@ -97,6 +97,32 @@ func (s *Store) GetLedgerEntry(ctx context.Context, id string) (*model.LedgerEnt
 	return scanLedgerEntry(row)
 }
 
+// GetLedgerEntryTx retrieves a single ledger entry within an existing transaction.
+func (s *Store) GetLedgerEntryTx(ctx context.Context, tx *sql.Tx, id string) (*model.LedgerEntry, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT entry_id,bucket_id,account_id,transaction_id,entry_type,
+		  amount_minor,currency,origin_type,principal_id,
+		  balance_before,balance_after,value_date,booking_datetime,business_day,
+		  narrative,payment_reference,fx_conversion_id,related_entry_id,
+		  mandate_id,sweep_execution_id,is_reversed,reversal_entry_id,
+		  st_from,chain_token
+		FROM ledger_entry WHERE entry_id=?`), id)
+	return scanLedgerEntry(row)
+}
+
+// PostTransactionInTx writes a transaction, entries, and balance updates within an existing transaction.
+func (s *Store) PostTransactionInTx(ctx context.Context, tx *sql.Tx, t *model.Transaction, entries []*model.LedgerEntry, newBalances []*model.BucketBalance) error {
+	return postTransactionTx(ctx, tx, t, entries, newBalances, s.Dialect().Rebind)
+}
+
+// MarkEntryReversedInTx marks a ledger entry as reversed within an existing transaction.
+func (s *Store) MarkEntryReversedInTx(ctx context.Context, tx *sql.Tx, originalID, reversalID string) error {
+	_, err := tx.ExecContext(ctx, s.Dialect().Rebind(
+		`UPDATE ledger_entry SET is_reversed=1, reversal_entry_id=? WHERE entry_id=?`),
+		reversalID, originalID)
+	return err
+}
+
 func scanLedgerEntry(row *sql.Row) (*model.LedgerEntry, error) {
 	var e model.LedgerEntry
 	var valueDate, bookingDT, stFrom string

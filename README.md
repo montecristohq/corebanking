@@ -112,6 +112,8 @@ erDiagram
 
 **EoD sweep optimisation** — when `SweepOptimise` is enabled on an account, the EoD sweep reserves the default bucket's next-day standing-order and direct-debit obligations before sweeping any excess to savings buckets, preventing inadvertent payment failures.
 
+**Ledger atomicity / TOCTOU prevention** — every ledger-mutating operation (`PostTransfer`, `PostFXTransfer`, `PostExternalCredit`, `ReverseEntry`) performs all balance reads, rule-set validation, chain-token computation, and writes inside a **single database transaction**. This eliminates the time-of-check/time-of-use race where a concurrent operation could alter a balance or bucket version between the read that validated the transfer and the write that applied it. `ReverseEntry` additionally combines the reversal post and the `MarkEntryReversed` update into that same transaction so the two steps cannot diverge. See [`tech_docs/services/ledger/`](tech_docs/services/ledger/) for full details.
+
 **finance.Money** — all externally visible monetary amounts use `gitlab.com/possumco/finance.Money` (amount + currency in one value). The persistence layer stores the constituent `amount_minor` and `currency` columns separately.
 
 ## Running the demos

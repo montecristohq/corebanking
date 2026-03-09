@@ -69,6 +69,22 @@ func (s *Store) GetBucketRuleSet(ctx context.Context, id string) (*model.BucketR
 	return scanBucketRuleSet(row)
 }
 
+// GetBucketRuleSetTx retrieves a rule set within an existing transaction.
+func (s *Store) GetBucketRuleSetTx(ctx context.Context, tx *sql.Tx, id string) (*model.BucketRuleSet, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT rule_set_id,created_at,created_by,description,
+		  min_balance,max_balance,min_transaction_debit,max_transaction_debit,
+		  min_transaction_credit,max_transaction_credit,
+		  daily_debit_limit,monthly_debit_limit,daily_credit_limit,monthly_credit_limit,
+		  allowed_debit_origins_json,allowed_credit_origins_json,
+		  withdrawal_notice_days,maturity_date,partial_withdrawal_json,
+		  investment_window_open,investment_window_close,
+		  escrow_purpose,escrow_release_condition,
+		  requires_owner_auth,cooling_off_hours
+		FROM bucket_rule_set WHERE rule_set_id=?`), id)
+	return scanBucketRuleSet(row)
+}
+
 func scanBucketRuleSet(row *sql.Row) (*model.BucketRuleSet, error) {
 	var rs model.BucketRuleSet
 	var createdAt string
@@ -223,6 +239,27 @@ func (s *Store) GetBucketDefinition(ctx context.Context, id string) (*model.Buck
 	return &def, nil
 }
 
+// GetBucketDefinitionTx retrieves a bucket definition within an existing transaction.
+func (s *Store) GetBucketDefinitionTx(ctx context.Context, tx *sql.Tx, id string) (*model.BucketDefinition, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT bucket_id,account_id,currency,is_default,opened_at,created_at,created_by
+		FROM bucket_definition WHERE bucket_id=?`), id)
+	var def model.BucketDefinition
+	var isDefault int
+	var openedAt, createdAt string
+	if err := row.Scan(&def.BucketID, &def.AccountID, &def.Currency, &isDefault,
+		&openedAt, &createdAt, &def.CreatedBy); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("bucket_definition %w", errNotFound)
+		}
+		return nil, err
+	}
+	def.IsDefault = isDefault != 0
+	def.OpenedAt, _ = dbstore.ParseTimestamp(openedAt)
+	def.CreatedAt, _ = dbstore.ParseTimestamp(createdAt)
+	return &def, nil
+}
+
 // AccountBuckets returns all bucket definitions for an account.
 func (s *Store) AccountBuckets(ctx context.Context, accountID string) ([]*model.BucketDefinition, error) {
 	rows, err := s.Query(ctx, `
@@ -259,6 +296,19 @@ func (s *Store) CurrentBucketVersion(ctx context.Context, bucketID string) (*mod
 		FROM bucket_version
 		WHERE bucket_id=? AND vt_to IS NULL AND st_to IS NULL
 		ORDER BY st_from DESC LIMIT 1`, bucketID)
+	return scanBucketVersion(row)
+}
+
+// CurrentBucketVersionTx returns the current bi-temporal bucket version within an existing transaction.
+func (s *Store) CurrentBucketVersionTx(ctx context.Context, tx *sql.Tx, bucketID string) (*model.BucketVersion, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT version_id,bucket_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,bucket_name,bucket_status,
+		  type_traits_json,rule_set_id,interest_structure_id,
+		  fee_schedule_id,overdraft_config_id,display_order,chain_token
+		FROM bucket_version
+		WHERE bucket_id=? AND vt_to IS NULL AND st_to IS NULL
+		ORDER BY st_from DESC LIMIT 1`), bucketID)
 	return scanBucketVersion(row)
 }
 
@@ -332,6 +382,18 @@ func (s *Store) CurrentBucketBalance(ctx context.Context, bucketID string) (*mod
 		FROM bucket_balance
 		WHERE bucket_id=? AND st_to IS NULL
 		ORDER BY st_from DESC LIMIT 1`, bucketID)
+	return scanBucketBalance(row)
+}
+
+// CurrentBucketBalanceTx returns the current bucket balance within an existing transaction.
+func (s *Store) CurrentBucketBalanceTx(ctx context.Context, tx *sql.Tx, bucketID string) (*model.BucketBalance, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT balance_id,bucket_id,account_id,st_from,st_to,
+		  current_balance,available_balance,reserved_amount,
+		  accrued_interest,accrued_fees,currency
+		FROM bucket_balance
+		WHERE bucket_id=? AND st_to IS NULL
+		ORDER BY st_from DESC LIMIT 1`), bucketID)
 	return scanBucketBalance(row)
 }
 
@@ -490,6 +552,38 @@ func (s *Store) GetOverdraftConfig(ctx context.Context, id string) (*model.Overd
 		  authorised_interest_id,unauthorised_interest_id,
 		  requires_credit_check,credit_check_reference,annual_review_date
 		FROM overdraft_config WHERE config_id=?`, id)
+	var oc model.OverdraftConfig
+	var createdAt string
+	var authInterest, unauthInterest, creditRef, annualReview sql.NullString
+	var requiresCredit int
+	if err := row.Scan(
+		&oc.ConfigID, &createdAt, &oc.CreatedBy, &oc.Description,
+		&oc.AuthorisedLimit, &oc.BufferAmount, &oc.UnauthorisedThreshold, &oc.GracePeriodHours,
+		&authInterest, &unauthInterest,
+		&requiresCredit, &creditRef, &annualReview,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("overdraft_config %w", errNotFound)
+		}
+		return nil, err
+	}
+	oc.CreatedAt, _ = dbstore.ParseTimestamp(createdAt)
+	oc.AuthorisedInterestID = authInterest.String
+	oc.UnauthorisedInterestID = unauthInterest.String
+	oc.CreditCheckReference = creditRef.String
+	oc.RequiresCreditCheck = requiresCredit != 0
+	oc.AnnualReviewDate = dbstore.NullableTimestamp(annualReview)
+	return &oc, nil
+}
+
+// GetOverdraftConfigTx retrieves an overdraft configuration within an existing transaction.
+func (s *Store) GetOverdraftConfigTx(ctx context.Context, tx *sql.Tx, id string) (*model.OverdraftConfig, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT config_id,created_at,created_by,description,
+		  authorised_limit,buffer_amount,unauthorised_threshold,grace_period_hours,
+		  authorised_interest_id,unauthorised_interest_id,
+		  requires_credit_check,credit_check_reference,annual_review_date
+		FROM overdraft_config WHERE config_id=?`), id)
 	var oc model.OverdraftConfig
 	var createdAt string
 	var authInterest, unauthInterest, creditRef, annualReview sql.NullString

@@ -13,7 +13,8 @@ Implements double-entry bookkeeping: every balance-affecting operation posts a s
 The ledger enforces:
 - **Double-entry invariant**: every operation produces exactly one DEBIT and one CREDIT entry.
 - **Balance atomicity**: entries and balance updates are written in the same database transaction.
-- **Chain integrity**: each entry has a chain token linking it to the previous entry for the same bucket.
+- **TOCTOU safety**: all reads, validations, and writes for a single operation share one database transaction, so no concurrent operation can alter the state between a validation read and the corresponding write.
+- **Chain integrity**: each entry has a chain token linking it to the previous entry for the same bucket, computed within the same transaction.
 - **Rule set enforcement**: debit limits, balance minimums, allowed origins.
 - **Same-currency enforcement** for `PostTransfer` (use `PostFXTransfer` for cross-currency).
 
@@ -164,13 +165,83 @@ Each `ledger_entry.chain_token` is sealed over:
 {
   "entry_id":    "<entry_id>",
   "bucket_id":   "<bucket_id>",
-  "amount":      <amount_minor>,
+  "amount":      "<amount_minor>",
   "entry_type":  "DEBIT|CREDIT",
-  "balance_after": <balance_after>
+  "balance_after": "<balance_after>"
 }
 ```
 
-The prior token is fetched from `LastLedgerEntryForBucket` within the same database transaction.
+The prior token is fetched from `LastLedgerEntryForBucket` within the same database transaction as the write, so the chain is always built over a consistent view of the ledger.
+
+---
+
+## Atomicity and Concurrency Safety
+
+### The problem: TOCTOU races
+
+Prior to the current implementation, each ledger-mutating method followed a two-phase pattern:
+
+1. **Read phase** — load balances, bucket/account versions, and rule sets using ordinary pool connections.
+2. **Write phase** — open a separate transaction and commit the entries and balance updates.
+
+Because these phases ran in different database transactions, a concurrent operation executing between them could:
+
+- **Double-spend**: reduce an account's balance between the balance read that passed the `INSUFFICIENT_FUNDS` check and the write that applied the debit.
+- **Bypass rule-set limits**: a second debit could be posted to a bucket after the daily-limit check passed but before the first debit was committed, causing both to slip through.
+- **Use stale state**: a bucket could be closed or its version changed between validation and write.
+- **Corrupt the chain**: a second entry could be committed between `LastLedgerEntryForBucket` and the insert of the new entry, producing a broken prior-token link.
+
+`computeLedgerChain` and `validateDebit` compounded this by each opening their own throw-away transactions (`BeginTx` / immediate `Rollback`) purely to issue reads — wasteful and still racing.
+
+Additionally, `ReverseEntry` called `PostTransaction` and then `MarkEntryReversed` as two **separate** transactions. If the process died or the second call failed after the first committed, the reversal entry would exist in the ledger without the original being marked reversed, leaving the data in an inconsistent state.
+
+### Current approach: one transaction per operation
+
+Every ledger-mutating method now wraps its entire body — reads, validations, chain computation, and writes — inside a single `store.WithTx` call. The flow for each method is:
+
+```text
+WithTx {
+    read account/bucket versions (Tx-aware)
+    read current balances (Tx-aware)
+    validate rule sets (Tx-aware)
+    compute new balances
+    fetch prior chain token (Tx-aware, same tx)
+    seal chain token
+    write transaction_record + ledger_entry rows + bucket_balance rows
+    [ReverseEntry only] update is_reversed on original entry
+}
+```
+
+All reads use dedicated `*Tx` store methods (`CurrentAccountVersionTx`, `CurrentBucketBalanceTx`, `GetBucketRuleSetTx`, `LastLedgerEntryForBucket`, etc.) that execute against the open `*sql.Tx` rather than acquiring a new connection from the pool. This is required for correctness on single-connection backends like SQLite: calling a non-Tx store method inside a `WithTx` callback would attempt to acquire a second connection while the transaction already holds the only one, causing a deadlock.
+
+### Tx-aware store methods
+
+The following methods were added to support in-transaction reads:
+
+| Package | Method | Reads from |
+|---|---|---|
+| `sqlstore` | `CurrentAccountVersionTx` | `account_version` |
+| `sqlstore` | `GetBucketDefinitionTx` | `bucket_definition` |
+| `sqlstore` | `CurrentBucketVersionTx` | `bucket_version` |
+| `sqlstore` | `CurrentBucketBalanceTx` | `bucket_balance` |
+| `sqlstore` | `GetBucketRuleSetTx` | `bucket_rule_set` |
+| `sqlstore` | `GetOverdraftConfigTx` | `overdraft_config` |
+| `sqlstore` | `GetLedgerEntryTx` | `ledger_entry` |
+| `sqlstore` | `PostTransactionInTx` | writes `transaction_record`, `ledger_entry`, `bucket_balance` |
+| `sqlstore` | `MarkEntryReversedInTx` | updates `ledger_entry.is_reversed` |
+
+The pre-existing `LastLedgerEntryForBucket` and `DailyDebitTotal` already accepted a `*sql.Tx` and are used unchanged.
+
+### `computeLedgerChain` and `validateDebit`
+
+Both internal helpers now accept a `*sql.Tx` parameter and forward it to their store calls:
+
+- `computeLedgerChain(ctx, tx, ...)` — passes `tx` to `LastLedgerEntryForBucket`; no longer opens its own transaction.
+- `validateDebit(ctx, tx, ...)` — passes `tx` to `GetBucketRuleSetTx` and `DailyDebitTotal`; no longer opens its own transaction for the daily-limit query.
+
+### What is not changed
+
+The public `PostTransaction` and `MarkEntryReversed` methods are retained unchanged; they are used by the sweep and EoD paths that manage their own transaction lifecycles. All read-only methods (`GetBalance`, `GetEntry`, `ListEntries`) are unaffected.
 
 ---
 

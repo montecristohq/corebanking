@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -61,212 +62,220 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		req.ValueDate = now
 	}
 
-	// Validate account is active.
-	acctVer, err := ls.svc.store.CurrentAccountVersion(ctx, req.AccountID)
-	if err != nil {
-		return nil, fmt.Errorf("get account version: %w", err)
-	}
-	if acctVer.AccountStatus != model.AccountStatusActive {
-		return nil, fmt.Errorf("%w", errAccountNotActive)
-	}
+	var result *PostTransferResult
+	err := ls.svc.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// Validate account is active.
+		acctVer, err := ls.svc.store.CurrentAccountVersionTx(ctx, tx, req.AccountID)
+		if err != nil {
+			return fmt.Errorf("get account version: %w", err)
+		}
+		if acctVer.AccountStatus != model.AccountStatusActive {
+			return fmt.Errorf("%w", errAccountNotActive)
+		}
 
-	// Get source bucket state.
-	fromDef, err := ls.svc.store.GetBucketDefinition(ctx, req.FromBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get source bucket: %w", err)
-	}
-	fromVer, err := ls.svc.store.CurrentBucketVersion(ctx, req.FromBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get source version: %w", err)
-	}
-	if fromVer.BucketStatus != model.BucketStatusActive && fromVer.BucketStatus != model.BucketStatusPendingClosure {
-		return nil, fmt.Errorf("BUCKET_NOT_ACTIVE: source bucket status is %s", fromVer.BucketStatus)
-	}
-	fromBal, err := ls.svc.store.CurrentBucketBalance(ctx, req.FromBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get source balance: %w", err)
-	}
+		// Get source bucket state.
+		fromDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.FromBucketID)
+		if err != nil {
+			return fmt.Errorf("get source bucket: %w", err)
+		}
+		fromVer, err := ls.svc.store.CurrentBucketVersionTx(ctx, tx, req.FromBucketID)
+		if err != nil {
+			return fmt.Errorf("get source version: %w", err)
+		}
+		if fromVer.BucketStatus != model.BucketStatusActive && fromVer.BucketStatus != model.BucketStatusPendingClosure {
+			return fmt.Errorf("BUCKET_NOT_ACTIVE: source bucket status is %s", fromVer.BucketStatus)
+		}
+		fromBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.FromBucketID)
+		if err != nil {
+			return fmt.Errorf("get source balance: %w", err)
+		}
 
-	// Get destination bucket state.
-	toDef, err := ls.svc.store.GetBucketDefinition(ctx, req.ToBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get dest bucket: %w", err)
-	}
-	toVer, err := ls.svc.store.CurrentBucketVersion(ctx, req.ToBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get dest version: %w", err)
-	}
-	if toVer.BucketStatus != model.BucketStatusActive {
-		return nil, fmt.Errorf("BUCKET_NOT_ACTIVE: dest bucket status is %s", toVer.BucketStatus)
-	}
-	toBal, err := ls.svc.store.CurrentBucketBalance(ctx, req.ToBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get dest balance: %w", err)
-	}
+		// Get destination bucket state.
+		toDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.ToBucketID)
+		if err != nil {
+			return fmt.Errorf("get dest bucket: %w", err)
+		}
+		toVer, err := ls.svc.store.CurrentBucketVersionTx(ctx, tx, req.ToBucketID)
+		if err != nil {
+			return fmt.Errorf("get dest version: %w", err)
+		}
+		if toVer.BucketStatus != model.BucketStatusActive {
+			return fmt.Errorf("BUCKET_NOT_ACTIVE: dest bucket status is %s", toVer.BucketStatus)
+		}
+		toBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.ToBucketID)
+		if err != nil {
+			return fmt.Errorf("get dest balance: %w", err)
+		}
 
-	// Currency consistency check.
-	currencyCode := req.Amount.Currency().Code
-	if fromDef.Currency != currencyCode || toDef.Currency != currencyCode {
-		return nil, fmt.Errorf("currency mismatch: use FXService for cross-currency transfers")
-	}
+		// Currency consistency check.
+		currencyCode := req.Amount.Currency().Code
+		if fromDef.Currency != currencyCode || toDef.Currency != currencyCode {
+			return fmt.Errorf("currency mismatch: use FXService for cross-currency transfers")
+		}
 
-	// Validate rule set constraints on source bucket.
-	if err := ls.validateDebit(ctx, fromDef, fromVer, fromBal, req); err != nil {
+		// Validate rule set constraints on source bucket.
+		if err := ls.validateDebit(ctx, tx, fromDef, fromVer, fromBal, req); err != nil {
+			return err
+		}
+
+		// Validate rule set constraints on destination bucket.
+		if err := ls.validateCredit(ctx, toDef, toVer, toBal, req); err != nil {
+			return err
+		}
+
+		amountMinor := req.Amount.Amount()
+
+		// Compute new balances.
+		newFromBalance := fromBal.CurrentBalance - amountMinor
+		newToBalance := toBal.CurrentBalance + amountMinor
+
+		// Determine overdraft headroom for source.
+		var overdraftLimit int64
+		if model.HasTrait(fromVer.TypeTraits, model.TraitOverdraftEligible) && fromVer.OverdraftConfigID != "" {
+			oc, err := ls.svc.store.GetOverdraftConfigTx(ctx, tx, fromVer.OverdraftConfigID)
+			if err == nil {
+				overdraftLimit = oc.AuthorisedLimit
+			}
+		}
+		newFromAvailable := model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, overdraftLimit)
+		if newFromAvailable < 0 {
+			return fmt.Errorf("INSUFFICIENT_FUNDS: available balance %d after transfer", newFromAvailable)
+		}
+
+		// Check SAVINGS min_balance.
+		if model.HasTrait(fromVer.TypeTraits, model.TraitSavings) {
+			ruleSet, err := ls.svc.store.GetBucketRuleSetTx(ctx, tx, fromVer.RuleSetID)
+			if err == nil && ruleSet.MinBalance != nil && newFromBalance < *ruleSet.MinBalance {
+				return fmt.Errorf("INSUFFICIENT_FUNDS_SAVINGS: debit would breach min_balance")
+			}
+		}
+
+		txID := model.NewID()
+		debitID := model.NewID()
+		creditID := model.NewID()
+
+		// Compute chain tokens for the two ledger entries.
+		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, amountMinor, fromBal.CurrentBalance, newFromBalance)
+		if err != nil {
+			return fmt.Errorf("debit chain: %w", err)
+		}
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, amountMinor, toBal.CurrentBalance, newToBalance)
+		if err != nil {
+			return fmt.Errorf("credit chain: %w", err)
+		}
+
+		t := &model.Transaction{
+			TransactionID: txID,
+			AccountID:     req.AccountID,
+			OriginType:    req.OriginType,
+			InitiatedBy:   req.PrincipalID,
+			InitiatedAt:   now,
+			Status:        model.TxStatusSettled,
+			EntryIDs:      []model.ID{debitID, creditID},
+			StFrom:        now,
+		}
+		settledAt := now
+		t.SettledAt = &settledAt
+
+		debitEntry := &model.LedgerEntry{
+			EntryID:          debitID,
+			BucketID:         req.FromBucketID,
+			AccountID:        req.AccountID,
+			TransactionID:    txID,
+			EntryType:        model.EntryDebit,
+			AmountMinor:      amountMinor,
+			Currency:         currencyCode,
+			OriginType:       req.OriginType,
+			PrincipalID:      req.PrincipalID,
+			BalanceBefore:    fromBal.CurrentBalance,
+			BalanceAfter:     newFromBalance,
+			ValueDate:        req.ValueDate,
+			BookingDatetime:  now,
+			Narrative:        req.Narrative,
+			RelatedEntryID:   creditID,
+			FXConversionID:   req.FXConvID,
+			SweepExecutionID: req.SweepExecID,
+			StFrom:           now,
+			ChainToken:       debitToken,
+		}
+
+		creditEntry := &model.LedgerEntry{
+			EntryID:          creditID,
+			BucketID:         req.ToBucketID,
+			AccountID:        req.AccountID,
+			TransactionID:    txID,
+			EntryType:        model.EntryCredit,
+			AmountMinor:      amountMinor,
+			Currency:         currencyCode,
+			OriginType:       req.OriginType,
+			PrincipalID:      req.PrincipalID,
+			BalanceBefore:    toBal.CurrentBalance,
+			BalanceAfter:     newToBalance,
+			ValueDate:        req.ValueDate,
+			BookingDatetime:  now,
+			Narrative:        req.Narrative,
+			RelatedEntryID:   debitID,
+			FXConversionID:   req.FXConvID,
+			SweepExecutionID: req.SweepExecID,
+			StFrom:           now,
+			ChainToken:       creditToken,
+		}
+
+		newFromBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         req.FromBucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newFromBalance,
+			AvailableBalance: newFromAvailable,
+			ReservedAmount:   fromBal.ReservedAmount,
+			AccruedInterest:  fromBal.AccruedInterest,
+			AccruedFees:      fromBal.AccruedFees,
+			Currency:         fromDef.Currency,
+		}
+		newToBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         req.ToBucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newToBalance,
+			AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
+			ReservedAmount:   toBal.ReservedAmount,
+			AccruedInterest:  toBal.AccruedInterest,
+			AccruedFees:      toBal.AccruedFees,
+			Currency:         toDef.Currency,
+		}
+
+		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
+			[]*model.LedgerEntry{debitEntry, creditEntry},
+			[]*model.BucketBalance{newFromBal, newToBal},
+		); err != nil {
+			return fmt.Errorf("post transaction: %w", err)
+		}
+
+		result = &PostTransferResult{
+			Transaction: t,
+			DebitEntry:  debitEntry,
+			CreditEntry: creditEntry,
+			FromBalance: newFromBal,
+			ToBalance:   newToBal,
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 
-	// Validate rule set constraints on destination bucket.
-	if err := ls.validateCredit(ctx, toDef, toVer, toBal, req); err != nil {
-		return nil, err
-	}
-
-	amountMinor := req.Amount.Amount()
-
-	// Compute new balances.
-	newFromBalance := fromBal.CurrentBalance - amountMinor
-	newToBalance := toBal.CurrentBalance + amountMinor
-
-	// Determine overdraft headroom for source.
-	var overdraftLimit int64
-	if model.HasTrait(fromVer.TypeTraits, model.TraitOverdraftEligible) && fromVer.OverdraftConfigID != "" {
-		oc, err := ls.svc.store.GetOverdraftConfig(ctx, fromVer.OverdraftConfigID)
-		if err == nil {
-			overdraftLimit = oc.AuthorisedLimit
-		}
-	}
-	newFromAvailable := model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, overdraftLimit)
-	if newFromAvailable < 0 {
-		return nil, fmt.Errorf("INSUFFICIENT_FUNDS: available balance %d after transfer", newFromAvailable)
-	}
-
-	// Check SAVINGS min_balance.
-	if model.HasTrait(fromVer.TypeTraits, model.TraitSavings) {
-		ruleSet, err := ls.svc.store.GetBucketRuleSet(ctx, fromVer.RuleSetID)
-		if err == nil && ruleSet.MinBalance != nil && newFromBalance < *ruleSet.MinBalance {
-			return nil, fmt.Errorf("INSUFFICIENT_FUNDS_SAVINGS: debit would breach min_balance")
-		}
-	}
-
-	txID := model.NewID()
-	debitID := model.NewID()
-	creditID := model.NewID()
-
-	// Compute chain tokens for the two ledger entries.
-	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, amountMinor, fromBal.CurrentBalance, newFromBalance)
-	if err != nil {
-		return nil, fmt.Errorf("debit chain: %w", err)
-	}
-	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, amountMinor, toBal.CurrentBalance, newToBalance)
-	if err != nil {
-		return nil, fmt.Errorf("credit chain: %w", err)
-	}
-
-	tx := &model.Transaction{
-		TransactionID: txID,
-		AccountID:     req.AccountID,
-		OriginType:    req.OriginType,
-		InitiatedBy:   req.PrincipalID,
-		InitiatedAt:   now,
-		Status:        model.TxStatusSettled,
-		EntryIDs:      []model.ID{debitID, creditID},
-		StFrom:        now,
-	}
-	settledAt := now
-	tx.SettledAt = &settledAt
-
-	debitEntry := &model.LedgerEntry{
-		EntryID:          debitID,
-		BucketID:         req.FromBucketID,
-		AccountID:        req.AccountID,
-		TransactionID:    txID,
-		EntryType:        model.EntryDebit,
-		AmountMinor:      amountMinor,
-		Currency:         currencyCode,
-		OriginType:       req.OriginType,
-		PrincipalID:      req.PrincipalID,
-		BalanceBefore:    fromBal.CurrentBalance,
-		BalanceAfter:     newFromBalance,
-		ValueDate:        req.ValueDate,
-		BookingDatetime:  now,
-		Narrative:        req.Narrative,
-		RelatedEntryID:   creditID,
-		FXConversionID:   req.FXConvID,
-		SweepExecutionID: req.SweepExecID,
-		StFrom:           now,
-		ChainToken:       debitToken,
-	}
-
-	creditEntry := &model.LedgerEntry{
-		EntryID:          creditID,
-		BucketID:         req.ToBucketID,
-		AccountID:        req.AccountID,
-		TransactionID:    txID,
-		EntryType:        model.EntryCredit,
-		AmountMinor:      amountMinor,
-		Currency:         currencyCode,
-		OriginType:       req.OriginType,
-		PrincipalID:      req.PrincipalID,
-		BalanceBefore:    toBal.CurrentBalance,
-		BalanceAfter:     newToBalance,
-		ValueDate:        req.ValueDate,
-		BookingDatetime:  now,
-		Narrative:        req.Narrative,
-		RelatedEntryID:   debitID,
-		FXConversionID:   req.FXConvID,
-		SweepExecutionID: req.SweepExecID,
-		StFrom:           now,
-		ChainToken:       creditToken,
-	}
-
-	newFromBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         req.FromBucketID,
-		AccountID:        req.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newFromBalance,
-		AvailableBalance: newFromAvailable,
-		ReservedAmount:   fromBal.ReservedAmount,
-		AccruedInterest:  fromBal.AccruedInterest,
-		AccruedFees:      fromBal.AccruedFees,
-		Currency:         fromDef.Currency,
-	}
-	newToBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         req.ToBucketID,
-		AccountID:        req.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newToBalance,
-		AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
-		ReservedAmount:   toBal.ReservedAmount,
-		AccruedInterest:  toBal.AccruedInterest,
-		AccruedFees:      toBal.AccruedFees,
-		Currency:         toDef.Currency,
-	}
-
-	if err := ls.svc.store.PostTransaction(ctx, tx,
-		[]*model.LedgerEntry{debitEntry, creditEntry},
-		[]*model.BucketBalance{newFromBal, newToBal},
-	); err != nil {
-		return nil, fmt.Errorf("post transaction: %w", err)
-	}
-
-	event := model.NewEvent(model.EventTransactionSettled, txID,
+	ls.svc.emit(model.NewEvent(model.EventTransactionSettled, result.Transaction.TransactionID,
 		req.PrincipalID, req.CorrelationID, map[string]any{
-			"transaction_id":  txID,
-			"from_bucket_id":  req.FromBucketID,
-			"to_bucket_id":    req.ToBucketID,
-			"amount_minor":    amountMinor,
-			"currency":        currencyCode,
-		})
-	ls.svc.emit(event)
+			"transaction_id": result.Transaction.TransactionID,
+			"from_bucket_id": req.FromBucketID,
+			"to_bucket_id":   req.ToBucketID,
+			"amount_minor":   result.DebitEntry.AmountMinor,
+			"currency":       result.DebitEntry.Currency,
+		}))
 
-	return &PostTransferResult{
-		Transaction: tx,
-		DebitEntry:  debitEntry,
-		CreditEntry: creditEntry,
-		FromBalance: newFromBal,
-		ToBalance:   newToBal,
-	}, nil
+	return result, nil
 }
 
 // PostFXTransferRequest carries data for a cross-currency inter-bucket transfer.
@@ -316,133 +325,148 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 
 	now := model.Now()
 
-	fromBal, err := ls.svc.store.CurrentBucketBalance(ctx, req.FromBucketID)
+	var result *PostFXTransferResult
+	err := ls.svc.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		fromBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.FromBucketID)
+		if err != nil {
+			return fmt.Errorf("get source balance: %w", err)
+		}
+		fromDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.FromBucketID)
+		if err != nil {
+			return fmt.Errorf("get source bucket: %w", err)
+		}
+
+		toBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.ToBucketID)
+		if err != nil {
+			return fmt.Errorf("get target balance: %w", err)
+		}
+		toDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.ToBucketID)
+		if err != nil {
+			return fmt.Errorf("get target bucket: %w", err)
+		}
+
+		newFromBalance := fromBal.CurrentBalance - sourceMinor
+		newToBalance := toBal.CurrentBalance + targetMinor
+
+		if newFromBalance < 0 {
+			return fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance, sourceMinor)
+		}
+
+		txID := model.NewID()
+		debitID := model.NewID()
+		creditID := model.NewID()
+
+		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, sourceMinor, fromBal.CurrentBalance, newFromBalance)
+		if err != nil {
+			return fmt.Errorf("debit chain: %w", err)
+		}
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, targetMinor, toBal.CurrentBalance, newToBalance)
+		if err != nil {
+			return fmt.Errorf("credit chain: %w", err)
+		}
+
+		t := &model.Transaction{
+			TransactionID: txID,
+			AccountID:     req.AccountID,
+			OriginType:    model.OriginFXConversionLeg,
+			InitiatedBy:   req.PrincipalID,
+			InitiatedAt:   now,
+			Status:        model.TxStatusSettled,
+			EntryIDs:      []model.ID{debitID, creditID},
+			StFrom:        now,
+		}
+		settledAt := now
+		t.SettledAt = &settledAt
+
+		debitEntry := &model.LedgerEntry{
+			EntryID:         debitID,
+			BucketID:        req.FromBucketID,
+			AccountID:       req.AccountID,
+			TransactionID:   txID,
+			EntryType:       model.EntryDebit,
+			AmountMinor:     sourceMinor,
+			Currency:        sourceCurrency,
+			OriginType:      model.OriginFXConversionLeg,
+			PrincipalID:     req.PrincipalID,
+			BalanceBefore:   fromBal.CurrentBalance,
+			BalanceAfter:    newFromBalance,
+			ValueDate:       now,
+			BookingDatetime: now,
+			Narrative:       req.Narrative,
+			RelatedEntryID:  creditID,
+			FXConversionID:  req.FXConvID,
+			StFrom:          now,
+			ChainToken:      debitToken,
+		}
+		creditEntry := &model.LedgerEntry{
+			EntryID:         creditID,
+			BucketID:        req.ToBucketID,
+			AccountID:       req.AccountID,
+			TransactionID:   txID,
+			EntryType:       model.EntryCredit,
+			AmountMinor:     targetMinor,
+			Currency:        targetCurrency,
+			OriginType:      model.OriginFXConversionLeg,
+			PrincipalID:     req.PrincipalID,
+			BalanceBefore:   toBal.CurrentBalance,
+			BalanceAfter:    newToBalance,
+			ValueDate:       now,
+			BookingDatetime: now,
+			Narrative:       req.Narrative,
+			RelatedEntryID:  debitID,
+			FXConversionID:  req.FXConvID,
+			StFrom:          now,
+			ChainToken:      creditToken,
+		}
+
+		newFromBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         req.FromBucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newFromBalance,
+			AvailableBalance: model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, 0),
+			ReservedAmount:   fromBal.ReservedAmount,
+			AccruedInterest:  fromBal.AccruedInterest,
+			AccruedFees:      fromBal.AccruedFees,
+			Currency:         fromDef.Currency,
+		}
+		newToBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         req.ToBucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newToBalance,
+			AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
+			ReservedAmount:   toBal.ReservedAmount,
+			AccruedInterest:  toBal.AccruedInterest,
+			AccruedFees:      toBal.AccruedFees,
+			Currency:         toDef.Currency,
+		}
+
+		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
+			[]*model.LedgerEntry{debitEntry, creditEntry},
+			[]*model.BucketBalance{newFromBal, newToBal},
+		); err != nil {
+			return fmt.Errorf("post fx transaction: %w", err)
+		}
+
+		result = &PostFXTransferResult{
+			Transaction: t,
+			DebitEntry:  debitEntry,
+			CreditEntry: creditEntry,
+			FromBalance: newFromBal,
+			ToBalance:   newToBal,
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get source balance: %w", err)
-	}
-	fromDef, err := ls.svc.store.GetBucketDefinition(ctx, req.FromBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get source bucket: %w", err)
+		return nil, err
 	}
 
-	toBal, err := ls.svc.store.CurrentBucketBalance(ctx, req.ToBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get target balance: %w", err)
-	}
-	toDef, err := ls.svc.store.GetBucketDefinition(ctx, req.ToBucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get target bucket: %w", err)
-	}
-
-	newFromBalance := fromBal.CurrentBalance - sourceMinor
-	newToBalance := toBal.CurrentBalance + targetMinor
-
-	if newFromBalance < 0 {
-		return nil, fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance, sourceMinor)
-	}
-
-	txID := model.NewID()
-	debitID := model.NewID()
-	creditID := model.NewID()
-
-	debitToken, err := ls.computeLedgerChain(ctx, req.FromBucketID, debitID, txID, model.EntryDebit, sourceMinor, fromBal.CurrentBalance, newFromBalance)
-	if err != nil {
-		return nil, fmt.Errorf("debit chain: %w", err)
-	}
-	creditToken, err := ls.computeLedgerChain(ctx, req.ToBucketID, creditID, txID, model.EntryCredit, targetMinor, toBal.CurrentBalance, newToBalance)
-	if err != nil {
-		return nil, fmt.Errorf("credit chain: %w", err)
-	}
-
-	tx := &model.Transaction{
-		TransactionID: txID,
-		AccountID:     req.AccountID,
-		OriginType:    model.OriginFXConversionLeg,
-		InitiatedBy:   req.PrincipalID,
-		InitiatedAt:   now,
-		Status:        model.TxStatusSettled,
-		EntryIDs:      []model.ID{debitID, creditID},
-		StFrom:        now,
-	}
-	settledAt := now
-	tx.SettledAt = &settledAt
-
-	debitEntry := &model.LedgerEntry{
-		EntryID:         debitID,
-		BucketID:        req.FromBucketID,
-		AccountID:       req.AccountID,
-		TransactionID:   txID,
-		EntryType:       model.EntryDebit,
-		AmountMinor:     sourceMinor,
-		Currency:        sourceCurrency,
-		OriginType:      model.OriginFXConversionLeg,
-		PrincipalID:     req.PrincipalID,
-		BalanceBefore:   fromBal.CurrentBalance,
-		BalanceAfter:    newFromBalance,
-		ValueDate:       now,
-		BookingDatetime: now,
-		Narrative:       req.Narrative,
-		RelatedEntryID:  creditID,
-		FXConversionID:  req.FXConvID,
-		StFrom:          now,
-		ChainToken:      debitToken,
-	}
-	creditEntry := &model.LedgerEntry{
-		EntryID:         creditID,
-		BucketID:        req.ToBucketID,
-		AccountID:       req.AccountID,
-		TransactionID:   txID,
-		EntryType:       model.EntryCredit,
-		AmountMinor:     targetMinor,
-		Currency:        targetCurrency,
-		OriginType:      model.OriginFXConversionLeg,
-		PrincipalID:     req.PrincipalID,
-		BalanceBefore:   toBal.CurrentBalance,
-		BalanceAfter:    newToBalance,
-		ValueDate:       now,
-		BookingDatetime: now,
-		Narrative:       req.Narrative,
-		RelatedEntryID:  debitID,
-		FXConversionID:  req.FXConvID,
-		StFrom:          now,
-		ChainToken:      creditToken,
-	}
-
-	newFromBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         req.FromBucketID,
-		AccountID:        req.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newFromBalance,
-		AvailableBalance: model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, 0),
-		ReservedAmount:   fromBal.ReservedAmount,
-		AccruedInterest:  fromBal.AccruedInterest,
-		AccruedFees:      fromBal.AccruedFees,
-		Currency:         fromDef.Currency,
-	}
-	newToBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         req.ToBucketID,
-		AccountID:        req.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newToBalance,
-		AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
-		ReservedAmount:   toBal.ReservedAmount,
-		AccruedInterest:  toBal.AccruedInterest,
-		AccruedFees:      toBal.AccruedFees,
-		Currency:         toDef.Currency,
-	}
-
-	if err := ls.svc.store.PostTransaction(ctx, tx,
-		[]*model.LedgerEntry{debitEntry, creditEntry},
-		[]*model.BucketBalance{newFromBal, newToBal},
-	); err != nil {
-		return nil, fmt.Errorf("post fx transaction: %w", err)
-	}
-
-	ls.svc.emit(model.NewEvent(model.EventTransactionSettled, txID,
+	ls.svc.emit(model.NewEvent(model.EventTransactionSettled, result.Transaction.TransactionID,
 		req.PrincipalID, req.CorrelationID, map[string]any{
-			"transaction_id":  txID,
+			"transaction_id":  result.Transaction.TransactionID,
 			"from_bucket_id":  req.FromBucketID,
 			"to_bucket_id":    req.ToBucketID,
 			"source_amount":   sourceMinor,
@@ -451,13 +475,7 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 			"target_currency": targetCurrency,
 		}))
 
-	return &PostFXTransferResult{
-		Transaction: tx,
-		DebitEntry:  debitEntry,
-		CreditEntry: creditEntry,
-		FromBalance: newFromBal,
-		ToBalance:   newToBal,
-	}, nil
+	return result, nil
 }
 
 // PostExternalCredit posts an inbound credit from an external counterparty to a bucket.
@@ -478,128 +496,137 @@ func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExterna
 		req.ValueDate = now
 	}
 
-	acctVer, err := ls.svc.store.CurrentAccountVersion(ctx, req.AccountID)
-	if err != nil {
-		return nil, fmt.Errorf("get account: %w", err)
-	}
-	// Inbound credits are allowed even in INBOUND_ONLY mode.
-	if acctVer.AccountStatus == model.AccountStatusClosed {
-		return nil, fmt.Errorf("ACCOUNT_NOT_ACTIVE: account is CLOSED")
-	}
+	var result *PostExternalCreditResult
+	err := ls.svc.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		acctVer, err := ls.svc.store.CurrentAccountVersionTx(ctx, tx, req.AccountID)
+		if err != nil {
+			return fmt.Errorf("get account: %w", err)
+		}
+		// Inbound credits are allowed even in INBOUND_ONLY mode.
+		if acctVer.AccountStatus == model.AccountStatusClosed {
+			return fmt.Errorf("ACCOUNT_NOT_ACTIVE: account is CLOSED")
+		}
 
-	bucketDef, err := ls.svc.store.GetBucketDefinition(ctx, req.BucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get bucket: %w", err)
-	}
-	bucketVer, err := ls.svc.store.CurrentBucketVersion(ctx, req.BucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get bucket version: %w", err)
-	}
-	if bucketVer.BucketStatus != model.BucketStatusActive {
-		return nil, fmt.Errorf("BUCKET_NOT_ACTIVE")
-	}
-	currentBal, err := ls.svc.store.CurrentBucketBalance(ctx, req.BucketID)
-	if err != nil {
-		return nil, fmt.Errorf("get balance: %w", err)
-	}
+		bucketDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.BucketID)
+		if err != nil {
+			return fmt.Errorf("get bucket: %w", err)
+		}
+		bucketVer, err := ls.svc.store.CurrentBucketVersionTx(ctx, tx, req.BucketID)
+		if err != nil {
+			return fmt.Errorf("get bucket version: %w", err)
+		}
+		if bucketVer.BucketStatus != model.BucketStatusActive {
+			return fmt.Errorf("BUCKET_NOT_ACTIVE")
+		}
+		currentBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.BucketID)
+		if err != nil {
+			return fmt.Errorf("get balance: %w", err)
+		}
 
-	creditCurrencyCode := req.Amount.Currency().Code
-	creditAmountMinor := req.Amount.Amount()
+		creditCurrencyCode := req.Amount.Currency().Code
+		creditAmountMinor := req.Amount.Amount()
 
-	if bucketDef.Currency != creditCurrencyCode {
-		return nil, fmt.Errorf("currency mismatch: bucket is %s, credit is %s", bucketDef.Currency, creditCurrencyCode)
-	}
+		if bucketDef.Currency != creditCurrencyCode {
+			return fmt.Errorf("currency mismatch: bucket is %s, credit is %s", bucketDef.Currency, creditCurrencyCode)
+		}
 
-	// Check INVESTMENT_WINDOW trait.
-	if model.HasTrait(bucketVer.TypeTraits, model.TraitInvestmentWindow) {
-		rs, err := ls.svc.store.GetBucketRuleSet(ctx, bucketVer.RuleSetID)
-		if err == nil {
-			if rs.InvestmentWindowOpen != nil && now.Before(*rs.InvestmentWindowOpen) {
-				return nil, fmt.Errorf("INVESTMENT_WINDOW_CLOSED: window not yet open")
-			}
-			if rs.InvestmentWindowClose != nil && now.After(*rs.InvestmentWindowClose) {
-				return nil, fmt.Errorf("INVESTMENT_WINDOW_CLOSED: window has closed")
+		// Check INVESTMENT_WINDOW trait.
+		if model.HasTrait(bucketVer.TypeTraits, model.TraitInvestmentWindow) {
+			rs, err := ls.svc.store.GetBucketRuleSetTx(ctx, tx, bucketVer.RuleSetID)
+			if err == nil {
+				if rs.InvestmentWindowOpen != nil && now.Before(*rs.InvestmentWindowOpen) {
+					return fmt.Errorf("INVESTMENT_WINDOW_CLOSED: window not yet open")
+				}
+				if rs.InvestmentWindowClose != nil && now.After(*rs.InvestmentWindowClose) {
+					return fmt.Errorf("INVESTMENT_WINDOW_CLOSED: window has closed")
+				}
 			}
 		}
-	}
 
-	// Check max balance.
-	newBalance := currentBal.CurrentBalance + creditAmountMinor
-	if ruleSet, err := ls.svc.store.GetBucketRuleSet(ctx, bucketVer.RuleSetID); err == nil {
-		if ruleSet.MaxBalance != nil && newBalance > *ruleSet.MaxBalance {
-			return nil, fmt.Errorf("credit would exceed max_balance")
+		// Check max balance.
+		newBalance := currentBal.CurrentBalance + creditAmountMinor
+		if ruleSet, err := ls.svc.store.GetBucketRuleSetTx(ctx, tx, bucketVer.RuleSetID); err == nil {
+			if ruleSet.MaxBalance != nil && newBalance > *ruleSet.MaxBalance {
+				return fmt.Errorf("credit would exceed max_balance")
+			}
 		}
-	}
 
-	txID := model.NewID()
-	creditID := model.NewID()
+		txID := model.NewID()
+		creditID := model.NewID()
 
-	creditToken, err := ls.computeLedgerChain(ctx, req.BucketID, creditID, txID, model.EntryCredit, creditAmountMinor, currentBal.CurrentBalance, newBalance)
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.BucketID, creditID, txID, model.EntryCredit, creditAmountMinor, currentBal.CurrentBalance, newBalance)
+		if err != nil {
+			return fmt.Errorf("credit chain: %w", err)
+		}
+
+		t := &model.Transaction{
+			TransactionID: txID,
+			AccountID:     req.AccountID,
+			OriginType:    model.OriginExternalCredit,
+			InitiatedBy:   req.PrincipalID,
+			InitiatedAt:   now,
+			Status:        model.TxStatusSettled,
+			EntryIDs:      []model.ID{creditID},
+			StFrom:        now,
+		}
+		settledAt := now
+		t.SettledAt = &settledAt
+
+		creditEntry := &model.LedgerEntry{
+			EntryID:          creditID,
+			BucketID:         req.BucketID,
+			AccountID:        req.AccountID,
+			TransactionID:    txID,
+			EntryType:        model.EntryCredit,
+			AmountMinor:      creditAmountMinor,
+			Currency:         creditCurrencyCode,
+			OriginType:       model.OriginExternalCredit,
+			PrincipalID:      req.PrincipalID,
+			BalanceBefore:    currentBal.CurrentBalance,
+			BalanceAfter:     newBalance,
+			ValueDate:        req.ValueDate,
+			BookingDatetime:  now,
+			Narrative:        req.Narrative,
+			PaymentReference: req.PaymentReference,
+			StFrom:           now,
+			ChainToken:       creditToken,
+		}
+
+		newBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         req.BucketID,
+			AccountID:        req.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newBalance,
+			AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
+			ReservedAmount:   currentBal.ReservedAmount,
+			AccruedInterest:  currentBal.AccruedInterest,
+			AccruedFees:      currentBal.AccruedFees,
+			Currency:         bucketDef.Currency,
+		}
+
+		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
+			[]*model.LedgerEntry{creditEntry},
+			[]*model.BucketBalance{newBal},
+		); err != nil {
+			return fmt.Errorf("post transaction: %w", err)
+		}
+
+		result = &PostExternalCreditResult{
+			Transaction: t,
+			Entry:       creditEntry,
+			NewBalance:  newBal,
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("credit chain: %w", err)
+		return nil, err
 	}
 
-	tx := &model.Transaction{
-		TransactionID: txID,
-		AccountID:     req.AccountID,
-		OriginType:    model.OriginExternalCredit,
-		InitiatedBy:   req.PrincipalID,
-		InitiatedAt:   now,
-		Status:        model.TxStatusSettled,
-		EntryIDs:      []model.ID{creditID},
-		StFrom:        now,
-	}
-	settledAt := now
-	tx.SettledAt = &settledAt
-
-	creditEntry := &model.LedgerEntry{
-		EntryID:          creditID,
-		BucketID:         req.BucketID,
-		AccountID:        req.AccountID,
-		TransactionID:    txID,
-		EntryType:        model.EntryCredit,
-		AmountMinor:      creditAmountMinor,
-		Currency:         creditCurrencyCode,
-		OriginType:       model.OriginExternalCredit,
-		PrincipalID:      req.PrincipalID,
-		BalanceBefore:    currentBal.CurrentBalance,
-		BalanceAfter:     newBalance,
-		ValueDate:        req.ValueDate,
-		BookingDatetime:  now,
-		Narrative:        req.Narrative,
-		PaymentReference: req.PaymentReference,
-		StFrom:           now,
-		ChainToken:       creditToken,
-	}
-
-	newBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         req.BucketID,
-		AccountID:        req.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newBalance,
-		AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
-		ReservedAmount:   currentBal.ReservedAmount,
-		AccruedInterest:  currentBal.AccruedInterest,
-		AccruedFees:      currentBal.AccruedFees,
-		Currency:         bucketDef.Currency,
-	}
-
-	if err := ls.svc.store.PostTransaction(ctx, tx,
-		[]*model.LedgerEntry{creditEntry},
-		[]*model.BucketBalance{newBal},
-	); err != nil {
-		return nil, fmt.Errorf("post transaction: %w", err)
-	}
-
-	ls.svc.emit(model.NewEvent(model.EventLedgerEntryPosted, creditID,
+	ls.svc.emit(model.NewEvent(model.EventLedgerEntryPosted, result.Entry.EntryID,
 		req.PrincipalID, req.CorrelationID, nil))
 
-	return &PostExternalCreditResult{
-		Transaction: tx,
-		Entry:       creditEntry,
-		NewBalance:  newBal,
-	}, nil
+	return result, nil
 }
 
 // PostExternalCreditRequest carries data for an inbound external credit.
@@ -631,95 +658,100 @@ func (ls *ledgerService) ReverseEntry(ctx context.Context, originalEntryID, prin
 	default:
 	}
 
-	orig, err := ls.svc.store.GetLedgerEntry(ctx, originalEntryID)
-	if err != nil {
-		return nil, fmt.Errorf("get original entry: %w", err)
-	}
-	if orig.IsReversed {
-		return nil, fmt.Errorf("entry %s is already reversed", originalEntryID)
-	}
-
 	now := model.Now()
-	currentBal, err := ls.svc.store.CurrentBucketBalance(ctx, orig.BucketID)
+
+	var reversal *model.LedgerEntry
+	err := ls.svc.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		orig, err := ls.svc.store.GetLedgerEntryTx(ctx, tx, originalEntryID)
+		if err != nil {
+			return fmt.Errorf("get original entry: %w", err)
+		}
+		if orig.IsReversed {
+			return fmt.Errorf("entry %s is already reversed", originalEntryID)
+		}
+
+		currentBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, orig.BucketID)
+		if err != nil {
+			return fmt.Errorf("get current balance: %w", err)
+		}
+
+		// The reversal is the mirror-image entry type.
+		reversalType := model.EntryCredit
+		if orig.EntryType == model.EntryCredit {
+			reversalType = model.EntryDebit
+		}
+
+		var newBalance int64
+		if reversalType == model.EntryCredit {
+			newBalance = currentBal.CurrentBalance + orig.AmountMinor
+		} else {
+			newBalance = currentBal.CurrentBalance - orig.AmountMinor
+		}
+
+		reversalID := model.NewID()
+		txID := model.NewID()
+
+		reversalToken, err := ls.computeLedgerChain(ctx, tx, orig.BucketID, reversalID, txID, reversalType, orig.AmountMinor, currentBal.CurrentBalance, newBalance)
+		if err != nil {
+			return fmt.Errorf("reversal chain: %w", err)
+		}
+
+		reversal = &model.LedgerEntry{
+			EntryID:         reversalID,
+			BucketID:        orig.BucketID,
+			AccountID:       orig.AccountID,
+			TransactionID:   txID,
+			EntryType:       reversalType,
+			AmountMinor:     orig.AmountMinor,
+			Currency:        orig.Currency,
+			OriginType:      model.OriginCorrection,
+			PrincipalID:     principalID,
+			BalanceBefore:   currentBal.CurrentBalance,
+			BalanceAfter:    newBalance,
+			ValueDate:       now,
+			BookingDatetime: now,
+			Narrative:       "Reversal of " + originalEntryID + ": " + reason,
+			RelatedEntryID:  originalEntryID,
+			StFrom:          now,
+			ChainToken:      reversalToken,
+		}
+
+		revTx := &model.Transaction{
+			TransactionID: txID,
+			AccountID:     orig.AccountID,
+			OriginType:    model.OriginCorrection,
+			InitiatedBy:   principalID,
+			InitiatedAt:   now,
+			Status:        model.TxStatusSettled,
+			EntryIDs:      []model.ID{reversalID},
+			StFrom:        now,
+		}
+		settledAt := now
+		revTx.SettledAt = &settledAt
+
+		newBal := &model.BucketBalance{
+			BalanceID:        model.NewID(),
+			BucketID:         orig.BucketID,
+			AccountID:        orig.AccountID,
+			StFrom:           now,
+			CurrentBalance:   newBalance,
+			AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
+			ReservedAmount:   currentBal.ReservedAmount,
+			AccruedInterest:  currentBal.AccruedInterest,
+			AccruedFees:      currentBal.AccruedFees,
+			Currency:         orig.Currency,
+		}
+
+		if err := ls.svc.store.PostTransactionInTx(ctx, tx, revTx,
+			[]*model.LedgerEntry{reversal},
+			[]*model.BucketBalance{newBal},
+		); err != nil {
+			return fmt.Errorf("post reversal: %w", err)
+		}
+		return ls.svc.store.MarkEntryReversedInTx(ctx, tx, originalEntryID, reversalID)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get current balance: %w", err)
-	}
-
-	// The reversal is the mirror-image entry type.
-	reversalType := model.EntryCredit
-	if orig.EntryType == model.EntryCredit {
-		reversalType = model.EntryDebit
-	}
-
-	var newBalance int64
-	if reversalType == model.EntryCredit {
-		newBalance = currentBal.CurrentBalance + orig.AmountMinor
-	} else {
-		newBalance = currentBal.CurrentBalance - orig.AmountMinor
-	}
-
-	reversalID := model.NewID()
-	txID := model.NewID()
-
-	reversalToken, err := ls.computeLedgerChain(ctx, orig.BucketID, reversalID, txID, reversalType, orig.AmountMinor, currentBal.CurrentBalance, newBalance)
-	if err != nil {
-		return nil, fmt.Errorf("reversal chain: %w", err)
-	}
-
-	reversal := &model.LedgerEntry{
-		EntryID:         reversalID,
-		BucketID:        orig.BucketID,
-		AccountID:       orig.AccountID,
-		TransactionID:   txID,
-		EntryType:       reversalType,
-		AmountMinor:     orig.AmountMinor,
-		Currency:        orig.Currency,
-		OriginType:      model.OriginCorrection,
-		PrincipalID:     principalID,
-		BalanceBefore:   currentBal.CurrentBalance,
-		BalanceAfter:    newBalance,
-		ValueDate:       now,
-		BookingDatetime: now,
-		Narrative:       "Reversal of " + originalEntryID + ": " + reason,
-		RelatedEntryID:  originalEntryID,
-		StFrom:          now,
-		ChainToken:      reversalToken,
-	}
-
-	revTx := &model.Transaction{
-		TransactionID: txID,
-		AccountID:     orig.AccountID,
-		OriginType:    model.OriginCorrection,
-		InitiatedBy:   principalID,
-		InitiatedAt:   now,
-		Status:        model.TxStatusSettled,
-		EntryIDs:      []model.ID{reversalID},
-		StFrom:        now,
-	}
-	settledAt := now
-	revTx.SettledAt = &settledAt
-
-	newBal := &model.BucketBalance{
-		BalanceID:        model.NewID(),
-		BucketID:         orig.BucketID,
-		AccountID:        orig.AccountID,
-		StFrom:           now,
-		CurrentBalance:   newBalance,
-		AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
-		ReservedAmount:   currentBal.ReservedAmount,
-		AccruedInterest:  currentBal.AccruedInterest,
-		AccruedFees:      currentBal.AccruedFees,
-		Currency:         orig.Currency,
-	}
-
-	if err := ls.svc.store.PostTransaction(ctx, revTx,
-		[]*model.LedgerEntry{reversal},
-		[]*model.BucketBalance{newBal},
-	); err != nil {
-		return nil, fmt.Errorf("post reversal: %w", err)
-	}
-	if err := ls.svc.store.MarkEntryReversed(ctx, originalEntryID, reversalID); err != nil {
-		return nil, fmt.Errorf("mark reversed: %w", err)
+		return nil, err
 	}
 
 	return reversal, nil
@@ -743,8 +775,8 @@ func (ls *ledgerService) ListEntries(ctx context.Context, bucketID model.ID, fro
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 // validateDebit enforces BucketRuleSet constraints for a debit operation.
-func (ls *ledgerService) validateDebit(ctx context.Context, def *model.BucketDefinition, ver *model.BucketVersion, bal *model.BucketBalance, req PostTransferRequest) error {
-	rs, err := ls.svc.store.GetBucketRuleSet(ctx, ver.RuleSetID)
+func (ls *ledgerService) validateDebit(ctx context.Context, tx *sql.Tx, def *model.BucketDefinition, ver *model.BucketVersion, bal *model.BucketBalance, req PostTransferRequest) error {
+	rs, err := ls.svc.store.GetBucketRuleSetTx(ctx, tx, ver.RuleSetID)
 	if err != nil {
 		return nil // if rule set not found, skip validation (fail-open for robustness)
 	}
@@ -783,11 +815,7 @@ func (ls *ledgerService) validateDebit(ctx context.Context, def *model.BucketDef
 
 	// Daily debit limit.
 	if rs.DailyDebitLimit != nil {
-		db := ls.svc.store.DB()
-		tx, _ := db.BeginTx(ctx, nil)
-		defer tx.Rollback()
 		dayTotal, err := ls.svc.store.DailyDebitTotal(ctx, tx, def.BucketID, model.Now())
-		_ = tx.Rollback()
 		if err == nil && dayTotal+req.Amount.Amount() > *rs.DailyDebitLimit {
 			return fmt.Errorf("DAILY_LIMIT_EXCEEDED: daily debit limit is %d", *rs.DailyDebitLimit)
 		}
@@ -805,18 +833,9 @@ func (ls *ledgerService) validateCredit(_ context.Context, _ *model.BucketDefini
 }
 
 // computeLedgerChain builds the chain token for a new ledger entry.
-func (ls *ledgerService) computeLedgerChain(ctx context.Context, bucketID, entryID, txID string, entryType model.EntryType, amount, before, after int64) (string, error) {
-	db := ls.svc.store.DB()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
+func (ls *ledgerService) computeLedgerChain(ctx context.Context, tx *sql.Tx, bucketID, entryID, txID string, entryType model.EntryType, amount, before, after int64) (string, error) {
 	priorToken := ""
-	last, err := ls.svc.store.LastLedgerEntryForBucket(ctx, tx, bucketID)
-	_ = tx.Rollback()
-	if err == nil {
+	if last, err := ls.svc.store.LastLedgerEntryForBucket(ctx, tx, bucketID); err == nil {
 		priorToken = last.ChainToken
 	}
 

@@ -121,6 +121,18 @@ func (s *Store) CurrentAccountVersion(ctx context.Context, accountID string) (*m
 	return scanAccountVersion(row)
 }
 
+// CurrentAccountVersionTx returns the current bi-temporal account version within an existing transaction.
+func (s *Store) CurrentAccountVersionTx(ctx context.Context, tx *sql.Tx, accountID string) (*model.AccountVersion, error) {
+	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
+		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,account_name,account_status,
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
+		FROM account_version
+		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL
+		ORDER BY st_from DESC LIMIT 1`), accountID)
+	return scanAccountVersion(row)
+}
+
 // LastAccountVersion returns the most recent account version (for prior chain token).
 func (s *Store) LastAccountVersion(ctx context.Context, accountID string) (*model.AccountVersion, error) {
 	row := s.QueryRow(ctx, `
