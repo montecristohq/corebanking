@@ -4,7 +4,7 @@ go 1.24.4
 
 require (
 	gitlab.com/possumco/chainhash v0.2.0
-	gitlab.com/possumco/dbstore v0.1.1
+	gitlab.com/possumco/dbstore v0.1.2
 	gitlab.com/possumco/finance v0.3.1
 	gitlab.com/possumco/timer v0.1.1
 )
