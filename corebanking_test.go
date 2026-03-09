@@ -8,9 +8,12 @@ import (
 
 	"gitlab.com/possumco/finance"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
+	"gitlab.com/possumco/corebanking/store/sqlstore"
 )
 
 // money is a test helper that builds a finance.Money value.
@@ -22,10 +25,24 @@ func money(amount int64, code string) finance.Money {
 	return finance.New(amount, curr)
 }
 
+// openTestStore opens an in-memory SQLite store with the schema applied.
+func openTestStore(t *testing.T) *dbstore.Store {
+	t.Helper()
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	return st
+}
+
 // testBank opens an in-memory bank for testing.
 func testBank(t *testing.T) corebanking.Bank {
 	t.Helper()
-	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
+	st := openTestStore(t)
+	b, err := corebanking.Open(st)
 	if err != nil {
 		t.Fatal("open bank:", err)
 	}
@@ -69,7 +86,14 @@ func seed(t *testing.T, b corebanking.Bank, currency string) (identityID, accoun
 
 func Example_openAccount() {
 	ctx := context.Background()
-	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	if err != nil {
+		panic(err)
+	}
+	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
+		panic(err)
+	}
+	bank, err := corebanking.Open(st)
 	if err != nil {
 		panic(err)
 	}
@@ -104,7 +128,14 @@ func Example_openAccount() {
 
 func Example_postTransfer() {
 	ctx := context.Background()
-	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	if err != nil {
+		panic(err)
+	}
+	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
+		panic(err)
+	}
+	bank, err := corebanking.Open(st)
 	if err != nil {
 		panic(err)
 	}
@@ -340,7 +371,8 @@ func TestCreateBucket_TraitValidation(t *testing.T) {
 }
 
 func TestCreateBucket_MaxBucketsLimit(t *testing.T) {
-	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"), corebanking.WithMaxBuckets(2))
+	st := openTestStore(t)
+	b, err := corebanking.Open(st, corebanking.WithMaxBuckets(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +716,8 @@ func TestReverseEntry(t *testing.T) {
 
 func TestEventSink(t *testing.T) {
 	var events []model.DomainEvent
-	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"), corebanking.WithEventSink(func(evt any) {
+	st := openTestStore(t)
+	b, err := corebanking.Open(st, corebanking.WithEventSink(func(evt any) {
 		if e, ok := evt.(model.DomainEvent); ok {
 			events = append(events, e)
 		}

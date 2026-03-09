@@ -27,7 +27,10 @@
 //
 // # Usage
 //
-//	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
+//	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+//	if err != nil { ... }
+//	if _, err := st.DB().Exec(sqlstore.Schema); err != nil { ... }
+//	b, err := corebanking.Open(st)
 //	if err != nil { ... }
 //	defer b.Close()
 //
@@ -36,6 +39,8 @@ package corebanking
 
 import (
 	"io"
+
+	"gitlab.com/possumco/dbstore"
 
 	"gitlab.com/possumco/corebanking/chain"
 	"gitlab.com/possumco/corebanking/service"
@@ -84,7 +89,7 @@ type Bank interface {
 
 // bank is the concrete implementation of Bank.
 type bank struct {
-	store *sqlstore.Store
+	store *dbstore.Store
 	svc   *service.Services
 }
 
@@ -100,44 +105,28 @@ func (b *bank) EoD() service.EoDService           { return b.svc.EoD }
 // Close releases the underlying database connection.
 func (b *bank) Close() error { return b.store.Close() }
 
-// SQLiteStore returns a StoreFactory that opens a SQLite database at dsn.
-// Use ":memory:" for an ephemeral in-memory database (schema is applied
-// automatically). File-backed databases must have the schema pre-applied.
-func SQLiteStore(dsn string) func() (*sqlstore.Store, error) {
-	return func() (*sqlstore.Store, error) {
-		return sqlstore.Open(dsn)
-	}
-}
-
-// Open opens a bank using the provided store factory. A fresh ECDSA key pair
+// Open opens a bank using the provided dbstore.Store. A fresh ECDSA key pair
 // is generated for chain-hash signing; the key is not persisted — if you need
 // to verify historical chain tokens across restarts, supply the key via
 // OpenWithKey.
-//
-// Example (SQLite in-memory):
-//
-//	b, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
-func Open(storeFactory func() (*sqlstore.Store, error), optFns ...func(*service.Options)) (Bank, error) {
+func Open(store *dbstore.Store, optFns ...func(*service.Options)) (Bank, error) {
 	mgr, err := chain.NewManager("corebanking")
 	if err != nil {
 		return nil, err
 	}
-	return openWithChain(storeFactory, mgr, optFns...)
+	return openWithChain(store, mgr, optFns...)
 }
 
-// OpenWithKey opens a bank using the provided store factory and chain.Manager.
+// OpenWithKey opens a bank using the provided dbstore.Store and chain.Manager.
 // Use this when you need chain token verification to survive process restarts.
-func OpenWithKey(storeFactory func() (*sqlstore.Store, error), mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
-	return openWithChain(storeFactory, mgr, optFns...)
+func OpenWithKey(store *dbstore.Store, mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
+	return openWithChain(store, mgr, optFns...)
 }
 
-func openWithChain(storeFactory func() (*sqlstore.Store, error), mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
-	st, err := storeFactory()
-	if err != nil {
-		return nil, err
-	}
+func openWithChain(store *dbstore.Store, mgr *chain.Manager, optFns ...func(*service.Options)) (Bank, error) {
+	st := sqlstore.Wrap(store)
 	svc := service.New(st, mgr, optFns...)
-	return &bank{store: st, svc: svc}, nil
+	return &bank{store: store, svc: svc}, nil
 }
 
 // WithEventSink returns an Options function that sets the event sink.

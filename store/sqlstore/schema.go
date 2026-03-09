@@ -1,14 +1,14 @@
 package sqlstore
 
-// schemaSQLitePragmas contains SQLite-specific session settings that must be
+// SQLitePragmas contains SQLite-specific session settings that must be
 // executed before the common DDL when running on SQLite.
-const schemaSQLitePragmas = `
+const SQLitePragmas = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA synchronous   = NORMAL;
 `
 
-// schemaCommon is the database-agnostic DDL for the core banking schema.
+// Schema is the database-agnostic DDL for the core banking schema.
 // It is valid on both SQLite (≥ 3.38) and PostgreSQL (≥ 9.5).
 //
 // All monetary amounts are stored as INTEGER in the currency's minor units.
@@ -16,7 +16,7 @@ PRAGMA synchronous   = NORMAL;
 // All UUIDs are stored as TEXT.
 // JSON arrays/objects are stored as TEXT.
 // Booleans are stored as INTEGER (0/1).
-const schemaCommon = `
+const Schema = `
 -- ─── Reference data ───────────────────────────────────────────────────────────
 
 CREATE TABLE IF NOT EXISTS address (

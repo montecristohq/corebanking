@@ -5,21 +5,23 @@ import (
 	"database/sql"
 	"fmt"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking/model"
 )
 
 // InsertFXRateRecord inserts an immutable FX rate record.
 func (s *Store) InsertFXRateRecord(ctx context.Context, r *model.FXRateRecord) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, s.rebind(`
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(`
 			INSERT INTO fx_rate_record
 			  (rate_id,base_currency,quote_currency,mid_rate,buy_rate,sell_rate,
 			   spread_bps,source,source_reference,valid_from,valid_to,created_at)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`),
 			r.RateID, r.BaseCurrency, r.QuoteCurrency,
 			r.MidRate, r.BuyRate, r.SellRate, r.SpreadBps,
-			string(r.Source), nullStr(r.SourceReference),
-			ts(r.ValidFrom), ts(r.ValidTo), ts(r.CreatedAt),
+			string(r.Source), dbstore.NullStr(r.SourceReference),
+			dbstore.NewTimestamp(r.ValidFrom), dbstore.NewTimestamp(r.ValidTo), dbstore.NewTimestamp(r.CreatedAt),
 		)
 		return err
 	})
@@ -28,7 +30,7 @@ func (s *Store) InsertFXRateRecord(ctx context.Context, r *model.FXRateRecord) e
 // BestFXRate returns the most recently created rate record for a currency pair
 // valid at the given timestamp.
 func (s *Store) BestFXRate(ctx context.Context, base, quote string, at model.ID) (*model.FXRateRecord, error) {
-	row := s.queryRow(ctx, `
+	row := s.QueryRow(ctx, `
 		SELECT rate_id,base_currency,quote_currency,mid_rate,buy_rate,sell_rate,
 		  spread_bps,source,source_reference,valid_from,valid_to,created_at
 		FROM fx_rate_record
@@ -52,17 +54,17 @@ func scanFXRate(row *sql.Row) (*model.FXRateRecord, error) {
 		}
 		return nil, err
 	}
-	r.ValidFrom, _ = pt(validFrom)
-	r.ValidTo, _ = pt(validTo)
-	r.CreatedAt, _ = pt(createdAt)
+	r.ValidFrom, _ = dbstore.ParseTimestamp(validFrom)
+	r.ValidTo, _ = dbstore.ParseTimestamp(validTo)
+	r.CreatedAt, _ = dbstore.ParseTimestamp(createdAt)
 	r.SourceReference = srcRef.String
 	return &r, nil
 }
 
 // InsertFXConversionRequest inserts a new FX conversion request.
 func (s *Store) InsertFXConversionRequest(ctx context.Context, req *model.FXConversionRequest) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return insertFXConversionRequest(ctx, tx, req, s.rebind)
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertFXConversionRequest(ctx, tx, req, s.Dialect().Rebind)
 	})
 }
 
@@ -93,23 +95,23 @@ func insertFXConversionRequest(ctx context.Context, tx *sql.Tx, req *model.FXCon
 		req.SourceBucketID, req.TargetBucketID,
 		req.SourceCurrency, req.TargetCurrency,
 		string(req.FixedSide), req.FixedAmountMinor, string(req.FXProcess), string(req.Status),
-		nullStr(req.RateRecordID), quotedMid, quotedSpread, appliedRate,
-		tsPtr(req.RateValidFrom), tsPtr(req.RateValidTo),
-		nullInt(req.SourceAmountMinor), nullInt(req.TargetAmountMinor),
-		nullInt(req.FeeAmountMinor), nullStr(req.FeeCurrency),
-		tsPtr(req.QuotePresentedAt), tsPtr(req.QuoteAcceptedAt),
-		tsPtr(req.QuoteRejectedAt), tsPtr(req.QuoteExpiredAt),
-		tsPtr(req.ExecutedAt), nullStr(req.ProviderReference),
-		nullStr(req.DebitEntryID), nullStr(req.CreditEntryID), nullStr(req.FeeEntryID),
-		ts(req.StFrom),
+		dbstore.NullStr(req.RateRecordID), quotedMid, quotedSpread, appliedRate,
+		dbstore.TimestampPtr(req.RateValidFrom), dbstore.TimestampPtr(req.RateValidTo),
+		dbstore.NullInt(req.SourceAmountMinor), dbstore.NullInt(req.TargetAmountMinor),
+		dbstore.NullInt(req.FeeAmountMinor), dbstore.NullStr(req.FeeCurrency),
+		dbstore.TimestampPtr(req.QuotePresentedAt), dbstore.TimestampPtr(req.QuoteAcceptedAt),
+		dbstore.TimestampPtr(req.QuoteRejectedAt), dbstore.TimestampPtr(req.QuoteExpiredAt),
+		dbstore.TimestampPtr(req.ExecutedAt), dbstore.NullStr(req.ProviderReference),
+		dbstore.NullStr(req.DebitEntryID), dbstore.NullStr(req.CreditEntryID), dbstore.NullStr(req.FeeEntryID),
+		dbstore.NewTimestamp(req.StFrom),
 	)
 	return err
 }
 
 // UpdateFXConversionStatus updates the status and execution fields of an FX request.
 func (s *Store) UpdateFXConversionStatus(ctx context.Context, req *model.FXConversionRequest) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, s.rebind(`
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(`
 			UPDATE fx_conversion_request SET
 			  status=?,applied_rate=?,source_amount_minor=?,target_amount_minor=?,
 			  fee_amount_minor=?,debit_entry_id=?,credit_entry_id=?,fee_entry_id=?,
@@ -117,10 +119,10 @@ func (s *Store) UpdateFXConversionStatus(ctx context.Context, req *model.FXConve
 			WHERE request_id=?`),
 			string(req.Status),
 			nullFloat64(req.AppliedRate),
-			nullInt(req.SourceAmountMinor), nullInt(req.TargetAmountMinor),
-			nullInt(req.FeeAmountMinor),
-			nullStr(req.DebitEntryID), nullStr(req.CreditEntryID), nullStr(req.FeeEntryID),
-			tsPtr(req.ExecutedAt), tsPtr(req.QuoteAcceptedAt), tsPtr(req.QuoteRejectedAt),
+			dbstore.NullInt(req.SourceAmountMinor), dbstore.NullInt(req.TargetAmountMinor),
+			dbstore.NullInt(req.FeeAmountMinor),
+			dbstore.NullStr(req.DebitEntryID), dbstore.NullStr(req.CreditEntryID), dbstore.NullStr(req.FeeEntryID),
+			dbstore.TimestampPtr(req.ExecutedAt), dbstore.TimestampPtr(req.QuoteAcceptedAt), dbstore.TimestampPtr(req.QuoteRejectedAt),
 			req.RequestID,
 		)
 		return err
@@ -129,7 +131,7 @@ func (s *Store) UpdateFXConversionStatus(ctx context.Context, req *model.FXConve
 
 // GetFXConversionRequest retrieves an FX conversion request by ID.
 func (s *Store) GetFXConversionRequest(ctx context.Context, id string) (*model.FXConversionRequest, error) {
-	row := s.queryRow(ctx, `
+	row := s.QueryRow(ctx, `
 		SELECT request_id,account_id,triggering_instruction,instruction_type,
 		  source_bucket_id,target_bucket_id,source_currency,target_currency,
 		  fixed_side,fixed_amount_minor,fx_process,status,
@@ -165,16 +167,16 @@ func scanFXConversionRequest(row *sql.Row) (*model.FXConversionRequest, error) {
 		}
 		return nil, err
 	}
-	req.StFrom, _ = pt(stFrom)
+	req.StFrom, _ = dbstore.ParseTimestamp(stFrom)
 	req.RateRecordID = rateRecordID.String
 	req.FeeCurrency = feeCurrency.String
 	req.ProviderReference = provRef.String
 	req.DebitEntryID = debitID.String
 	req.CreditEntryID = creditID.String
 	req.FeeEntryID = feeID.String
-	req.RateValidFrom = nullableTS(rateFrom)
-	req.RateValidTo = nullableTS(rateTo)
-	req.ExecutedAt = nullableTS(executedAt)
+	req.RateValidFrom = dbstore.NullableTimestamp(rateFrom)
+	req.RateValidTo = dbstore.NullableTimestamp(rateTo)
+	req.ExecutedAt = dbstore.NullableTimestamp(executedAt)
 	if quotedMid.Valid {
 		req.QuotedMidRate = &quotedMid.Float64
 	}

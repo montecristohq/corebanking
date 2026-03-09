@@ -22,12 +22,39 @@ cmd/
 
 service/        — domain service layer (business logic)
 store/
-  sqlstore/     — SQLite persistence (WAL mode, FK-safe ordering)
+  sqlstore/     — domain SQL methods wrapping a dbstore.Store
 model/          — domain types (bi-temporal, value types, enums)
 chain/          — ECDSA chain-hash integrity manager
 ```
 
+The persistence layer is built on [`gitlab.com/possumco/dbstore`](https://gitlab.com/possumco/dbstore), which provides a dialect-aware `Store` type (SQLite and PostgreSQL), prepared-statement caching, and helper functions for timestamp and nullable-value marshalling. The `store/sqlstore` package adds domain-specific query methods on top of that foundation.
+
 Services are exposed as `interface` types with default in-process implementations.  This permits engineers to create their own wrapper implementations (e.g. to create microservices) if desired.
+
+### Quick start
+
+```go
+import (
+    "gitlab.com/possumco/dbstore"
+    "gitlab.com/possumco/corebanking"
+    "gitlab.com/possumco/corebanking/store/sqlstore"
+)
+
+// 1. Open the database store (caller chooses the backend).
+st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+if err != nil { log.Fatal(err) }
+if _, err := st.DB().Exec(sqlstore.Schema); err != nil { log.Fatal(err) }
+
+// 2. Open the bank, passing the store directly.
+b, err := corebanking.Open(st, corebanking.WithMaxBuckets(10))
+if err != nil { log.Fatal(err) }
+defer b.Close()
+
+// 3. Use domain services.
+result, err := b.Identity().Create(ctx, service.CreateIdentityRequest{...})
+```
+
+For PostgreSQL, create the store with `dbstore.OpenPostgres(db)` (schema must be pre-applied externally) and pass it to `corebanking.Open` identically.
 
 ### Data schema
 

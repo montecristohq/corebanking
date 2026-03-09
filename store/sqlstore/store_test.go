@@ -5,16 +5,22 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/store/sqlstore"
 )
 
 func openStore(t *testing.T) *sqlstore.Store {
 	t.Helper()
-	s, err := sqlstore.Open(":memory:")
+	ds, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
 	if err != nil {
-		t.Fatalf("open store: %v", err)
+		t.Fatalf("open dbstore: %v", err)
 	}
+	if _, err := ds.DB().Exec(sqlstore.Schema); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	s := sqlstore.Wrap(ds)
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -23,14 +29,6 @@ func TestOpen_InMemory(t *testing.T) {
 	s := openStore(t)
 	if s == nil {
 		t.Fatal("expected non-nil store")
-	}
-}
-
-func TestOpen_InvalidDSN(t *testing.T) {
-	// A file-backed path without schema should fail schema verification.
-	_, err := sqlstore.Open("/tmp/corebanking_no_schema_test.db")
-	if err == nil {
-		t.Error("expected error for schema-less database")
 	}
 }
 

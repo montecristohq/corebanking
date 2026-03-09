@@ -8,15 +8,25 @@ import (
 	"log"
 	"time"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
+	"gitlab.com/possumco/corebanking/store/sqlstore"
 )
 
 func main() {
 	ctx := context.Background()
 
-	bank, err := corebanking.Open(corebanking.SQLiteStore(":memory:"))
+	st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := st.DB().Exec(sqlstore.Schema); err != nil {
+		log.Fatal(err)
+	}
+	bank, err := corebanking.Open(st)
 	if err != nil {
 		log.Fatal(err)
 	}

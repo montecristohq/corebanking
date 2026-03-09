@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking/model"
 )
 
 // InsertSweepRuleDefinition inserts a sweep rule definition record.
 func (s *Store) InsertSweepRuleDefinition(ctx context.Context, r *model.SweepRuleDefinition) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return insertSweepRule(ctx, tx, r, s.rebind)
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertSweepRule(ctx, tx, r, s.Dialect().Rebind)
 	})
 }
 
@@ -39,22 +41,22 @@ func insertSweepRule(ctx context.Context, tx *sql.Tx, r *model.SweepRuleDefiniti
 		   max_single_sweep_minor,min_single_sweep_minor)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		r.RuleID, r.AccountID,
-		ts(r.VtFrom), tsPtr(r.VtTo), ts(r.StFrom), tsPtr(r.StTo),
+		dbstore.NewTimestamp(r.VtFrom), dbstore.TimestampPtr(r.VtTo), dbstore.NewTimestamp(r.StFrom), dbstore.TimestampPtr(r.StTo),
 		r.RecordedBy, r.RecordReason,
 		r.RuleName, string(r.RuleType), boolInt(r.IsActive), r.Priority,
-		nullStr(r.SourceBucketID), nullStr(r.TargetBucketID),
+		dbstore.NullStr(r.SourceBucketID), dbstore.NullStr(r.TargetBucketID),
 		triggerStr, amountTypeStr,
-		nullInt(r.FixedAmountMinor), nullInt(r.ThresholdAmountMinor), nullInt(r.TargetBalanceMinor),
-		nullStr(r.Schedule), fxProcess, nullStr(r.PolicyID), string(policyParams),
-		nullInt(r.MaxSingleSweepMinor), nullInt(r.MinSingleSweepMinor),
+		dbstore.NullInt(r.FixedAmountMinor), dbstore.NullInt(r.ThresholdAmountMinor), dbstore.NullInt(r.TargetBalanceMinor),
+		dbstore.NullStr(r.Schedule), fxProcess, dbstore.NullStr(r.PolicyID), string(policyParams),
+		dbstore.NullInt(r.MaxSingleSweepMinor), dbstore.NullInt(r.MinSingleSweepMinor),
 	)
 	return err
 }
 
 // CloseSweepRuleDefinition closes the sweep rule (sets vt_to and st_to).
 func (s *Store) CloseSweepRuleDefinition(ctx context.Context, ruleID string, vtTo, stTo model.ID) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, s.rebind(
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(
 			`UPDATE sweep_rule_definition SET vt_to=?, st_to=?, is_active=0 WHERE rule_id=?`),
 			vtTo, stTo, ruleID)
 		return err
@@ -63,7 +65,7 @@ func (s *Store) CloseSweepRuleDefinition(ctx context.Context, ruleID string, vtT
 
 // ActiveSweepRules returns all active sweep rules for an account.
 func (s *Store) ActiveSweepRules(ctx context.Context, accountID string) ([]*model.SweepRuleDefinition, error) {
-	rows, err := s.query(ctx, `
+	rows, err := s.Query(ctx, `
 		SELECT rule_id,account_id,vt_from,vt_to,st_from,st_to,recorded_by,record_reason,
 		  rule_name,rule_type,is_active,priority,
 		  source_bucket_id,target_bucket_id,trigger,amount_type,
@@ -107,10 +109,10 @@ func scanSweepRule(rows *sql.Rows) (*model.SweepRuleDefinition, error) {
 	); err != nil {
 		return nil, err
 	}
-	r.VtFrom, _ = pt(vtFrom)
-	r.StFrom, _ = pt(stFrom)
-	r.VtTo = nullableTS(vtTo)
-	r.StTo = nullableTS(stTo)
+	r.VtFrom, _ = dbstore.ParseTimestamp(vtFrom)
+	r.StFrom, _ = dbstore.ParseTimestamp(stFrom)
+	r.VtTo = dbstore.NullableTimestamp(vtTo)
+	r.StTo = dbstore.NullableTimestamp(stTo)
 	r.IsActive = isActive != 0
 	r.SourceBucketID = srcBucket.String
 	r.TargetBucketID = tgtBucket.String
@@ -141,9 +143,9 @@ func scanSweepRule(rows *sql.Rows) (*model.SweepRuleDefinition, error) {
 
 // InsertSweepExecution inserts an immutable sweep execution record.
 func (s *Store) InsertSweepExecution(ctx context.Context, e *model.SweepExecution) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		ctxJSON, _ := json.Marshal(e.TriggerContext)
-		_, err := tx.ExecContext(ctx, s.rebind(`
+		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(`
 			INSERT INTO sweep_execution
 			  (execution_id,rule_id,rule_vt_from,account_id,
 			   source_bucket_id,target_bucket_id,trigger_type,trigger_context_json,
@@ -151,15 +153,15 @@ func (s *Store) InsertSweepExecution(ctx context.Context, e *model.SweepExecutio
 			   fx_conversion_id,debit_entry_id,credit_entry_id,
 			   executed_at,business_day,status,skip_reason,failure_reason,st_from)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
-			e.ExecutionID, e.RuleID, ts(e.RuleVtFrom), e.AccountID,
+			e.ExecutionID, e.RuleID, dbstore.NewTimestamp(e.RuleVtFrom), e.AccountID,
 			e.SourceBucketID, e.TargetBucketID,
 			string(e.TriggerType), string(ctxJSON),
-			nullStr(e.PolicyID), nullStr(e.PolicyRationale),
+			dbstore.NullStr(e.PolicyID), dbstore.NullStr(e.PolicyRationale),
 			e.SweepAmountMinor, e.SourceCurrency, e.TargetCurrency,
-			nullStr(e.FXConversionID), e.DebitEntryID, e.CreditEntryID,
-			ts(e.ExecutedAt), e.BusinessDay.Format("2006-01-02"),
-			string(e.Status), nullStr(e.SkipReason), nullStr(e.FailureReason),
-			ts(e.StFrom),
+			dbstore.NullStr(e.FXConversionID), e.DebitEntryID, e.CreditEntryID,
+			dbstore.NewTimestamp(e.ExecutedAt), e.BusinessDay.Format("2006-01-02"),
+			string(e.Status), dbstore.NullStr(e.SkipReason), dbstore.NullStr(e.FailureReason),
+			dbstore.NewTimestamp(e.StFrom),
 		)
 		return err
 	})
@@ -167,7 +169,7 @@ func (s *Store) InsertSweepExecution(ctx context.Context, e *model.SweepExecutio
 
 // SweepExecutionsForAccount returns sweep execution history for an account.
 func (s *Store) SweepExecutionsForAccount(ctx context.Context, accountID string) ([]*model.SweepExecution, error) {
-	rows, err := s.query(ctx, `
+	rows, err := s.Query(ctx, `
 		SELECT execution_id,rule_id,rule_vt_from,account_id,
 		  source_bucket_id,target_bucket_id,trigger_type,trigger_context_json,
 		  policy_id,policy_rationale,sweep_amount_minor,source_currency,target_currency,
@@ -194,10 +196,10 @@ func (s *Store) SweepExecutionsForAccount(ctx context.Context, accountID string)
 		); err != nil {
 			return nil, fmt.Errorf("scan sweep_execution: %w", err)
 		}
-		e.RuleVtFrom, _ = pt(ruleVtFrom)
-		e.ExecutedAt, _ = pt(executedAt)
-		e.BusinessDay, _ = pt(businessDay)
-		e.StFrom, _ = pt(stFrom)
+		e.RuleVtFrom, _ = dbstore.ParseTimestamp(ruleVtFrom)
+		e.ExecutedAt, _ = dbstore.ParseTimestamp(executedAt)
+		e.BusinessDay, _ = dbstore.ParseTimestamp(businessDay)
+		e.StFrom, _ = dbstore.ParseTimestamp(stFrom)
 		e.PolicyID = policyID.String
 		e.PolicyRationale = policyRationale.String
 		e.FXConversionID = fxConvID.String

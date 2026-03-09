@@ -7,6 +7,8 @@ import (
 
 	"gitlab.com/possumco/finance"
 
+	"gitlab.com/possumco/dbstore"
+
 	"gitlab.com/possumco/corebanking/chain"
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/service"
@@ -15,10 +17,14 @@ import (
 
 func openServices(t *testing.T) *service.Services {
 	t.Helper()
-	st, err := sqlstore.Open(":memory:")
+	ds, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
 	if err != nil {
-		t.Fatalf("open store: %v", err)
+		t.Fatalf("open dbstore: %v", err)
 	}
+	if _, err := ds.DB().Exec(sqlstore.Schema); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	st := sqlstore.Wrap(ds)
 	mgr, err := chain.NewManager("test")
 	if err != nil {
 		t.Fatalf("new chain manager: %v", err)
@@ -1556,10 +1562,14 @@ func (s *stubEoDService) GetSnapshot(_ context.Context, _ model.ID, _ time.Time)
 // TestWithServiceOverrides verifies that all With...() option functions correctly
 // override the default service implementations in New().
 func TestWithServiceOverrides(t *testing.T) {
-	st, err := sqlstore.Open(":memory:")
+	ds, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ds.DB().Exec(sqlstore.Schema); err != nil {
+		t.Fatal(err)
+	}
+	st := sqlstore.Wrap(ds)
 	defer st.Close()
 	mgr, _ := chain.NewManager("test")
 
