@@ -19,7 +19,7 @@ type bucketService struct {
 // CreateBucketRequest carries the data needed to create a new non-default bucket.
 type CreateBucketRequest struct {
 	AccountID     model.ID                // account to which the bucket belongs
-	Currency      string                  // ISO-4217 currency code; immutable after creation
+	Currency      finance.Currency        // currency code; immutable after creation
 	BucketName    string                  // human-readable name for the bucket
 	TypeTraits    []model.BucketTypeTrait // behavioural traits (e.g. SAVINGS, FIXED_TERM); must be compatible
 	RuleSet       *model.BucketRuleSet    // operational rule set; a minimal default is created if nil
@@ -94,7 +94,7 @@ func (bs *bucketService) CreateBucket(ctx context.Context, req CreateBucketReque
 	def := &model.BucketDefinition{
 		BucketID:  bucketID,
 		AccountID: req.AccountID,
-		Currency:  req.Currency,
+		Currency:  req.Currency.Code,
 		IsDefault: false,
 		OpenedAt:  now,
 		CreatedAt: now,
@@ -104,7 +104,7 @@ func (bs *bucketService) CreateBucket(ctx context.Context, req CreateBucketReque
 	verToken, err := bs.svc.chain.Seal(map[string]any{
 		"bucket_id":  bucketID,
 		"account_id": req.AccountID,
-		"currency":   req.Currency,
+		"currency":   req.Currency.Code,
 		"status":     string(model.BucketStatusActive),
 		"traits":     req.TypeTraits,
 	}, "")
@@ -134,12 +134,11 @@ func (bs *bucketService) CreateBucket(ctx context.Context, req CreateBucketReque
 		BucketID:         bucketID,
 		AccountID:        req.AccountID,
 		StFrom:           now,
-		CurrentBalance:   0,
-		AvailableBalance: 0,
-		ReservedAmount:   0,
-		AccruedInterest:  0,
-		AccruedFees:      0,
-		Currency:         req.Currency,
+		CurrentBalance:   finance.New(0, req.Currency),
+		AvailableBalance: finance.New(0, req.Currency),
+		ReservedAmount:   finance.New(0, req.Currency),
+		AccruedInterest:  finance.New(0, req.Currency),
+		AccruedFees:      finance.New(0, req.Currency),
 	}
 
 	if err := bs.svc.store.InsertBucket(ctx, def, ver, bal); err != nil {
@@ -150,7 +149,7 @@ func (bs *bucketService) CreateBucket(ctx context.Context, req CreateBucketReque
 		req.PrincipalID, req.CorrelationID, map[string]any{
 			"bucket_id":  bucketID,
 			"account_id": req.AccountID,
-			"currency":   req.Currency,
+			"currency":   req.Currency.Code,
 			"traits":     req.TypeTraits,
 		})
 	bs.svc.emit(event)
@@ -242,7 +241,7 @@ func (bs *bucketService) CloseBucket(ctx context.Context, req CloseBucketRequest
 	}
 
 	// Sweep residual balance to target if non-zero.
-	if bal.CurrentBalance != 0 {
+	if bal.CurrentBalance.Amount() != 0 {
 		targetBucketID := req.TargetBucketID
 		if targetBucketID == "" {
 			// Default to the account's Default Bucket.
@@ -264,12 +263,11 @@ func (bs *bucketService) CloseBucket(ctx context.Context, req CloseBucketRequest
 		}
 
 		// Post same-currency sweep.
-		curr, _ := finance.Get(def.Currency)
 		_, err = bs.svc.Ledger.PostTransfer(ctx, PostTransferRequest{
 			AccountID:     def.AccountID,
 			FromBucketID:  req.BucketID,
 			ToBucketID:    targetBucketID,
-			Amount:        finance.New(bal.CurrentBalance, curr),
+			Amount:        bal.CurrentBalance,
 			OriginType:    model.OriginBucketClosureSweep,
 			PrincipalID:   req.PrincipalID,
 			CorrelationID: req.CorrelationID,

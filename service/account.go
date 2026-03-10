@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"gitlab.com/possumco/finance"
 	"gitlab.com/possumco/timer"
 
 	"gitlab.com/possumco/corebanking/model"
@@ -23,7 +24,7 @@ type OpenAccountRequest struct {
 	ProductCode      string              // institution product code
 	AddressID        model.ID            // account jurisdiction address (FK → Address)
 	EoDConfigID      model.ID            // FK → EndOfDayConfig; may be "" if assigned later
-	Currency         string              // ISO-4217; permanently defines the primary currency
+	Currency         finance.Currency    // permanently defines the primary currency
 	PrincipalID      model.ID            // operator or system identity performing the action
 	CorrelationID    model.ID            // trace ID
 }
@@ -103,7 +104,7 @@ func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 		}
 		seen[id] = true
 	}
-	if req.AccountName == "" || req.Currency == "" {
+	if req.AccountName == "" || !req.Currency.IsValid() {
 		return nil, fmt.Errorf("account_name and currency are required")
 	}
 
@@ -126,7 +127,7 @@ func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 	defaultBucket := &model.BucketDefinition{
 		BucketID:  bucketID,
 		AccountID: accountID,
-		Currency:  req.Currency,
+		Currency:  req.Currency.Code,
 		IsDefault: true,
 		OpenedAt:  now,
 		CreatedAt: now,
@@ -136,7 +137,7 @@ func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 	bucketVerToken, err := as.svc.chain.Seal(map[string]any{
 		"bucket_id":  bucketID,
 		"account_id": accountID,
-		"currency":   req.Currency,
+		"currency":   req.Currency.Code,
 		"status":     string(model.BucketStatusActive),
 	}, "")
 	if err != nil {
@@ -165,12 +166,11 @@ func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 		BucketID:         bucketID,
 		AccountID:        accountID,
 		StFrom:           now,
-		CurrentBalance:   0,
-		AvailableBalance: 0,
-		ReservedAmount:   0,
-		AccruedInterest:  0,
-		AccruedFees:      0,
-		Currency:         req.Currency,
+		CurrentBalance:   finance.New(0, req.Currency),
+		AvailableBalance: finance.New(0, req.Currency),
+		ReservedAmount:   finance.New(0, req.Currency),
+		AccruedInterest:  finance.New(0, req.Currency),
+		AccruedFees:      finance.New(0, req.Currency),
 	}
 
 	acctToken, err := as.svc.chain.Seal(map[string]any{
@@ -243,7 +243,7 @@ func (as *accountService) Open(ctx context.Context, req OpenAccountRequest) (*Op
 			"account_id":     accountID,
 			"ownership_type": string(ownershipType),
 			"owner_ids":      req.OwnerIdentityIDs,
-			"currency":       req.Currency,
+			"currency":       req.Currency.Code,
 		})
 	as.svc.emit(event)
 
@@ -635,7 +635,7 @@ type CreateStandingOrderRequest struct {
 	AccountID       model.ID          // account on which the standing order is registered
 	PayeeIdentifier map[string]string // scheme-specific payee fields
 	AmountMinor     int64             // payment amount in the currency's minor units
-	Currency        string            // ISO-4217 currency code
+	Currency        finance.Currency  // currency of the payment
 	Frequency       model.PaymentFrequency
 	FirstPayment    time.Time
 	LastPayment     *time.Time
@@ -659,7 +659,7 @@ func (as *accountService) CreateStandingOrder(ctx context.Context, req CreateSta
 		},
 		PayeeIdentifier: req.PayeeIdentifier,
 		AmountMinor:     req.AmountMinor,
-		Currency:        req.Currency,
+		Currency:        req.Currency.Code,
 		Frequency:       req.Frequency,
 		FirstPayment:    req.FirstPayment,
 		LastPayment:     req.LastPayment,

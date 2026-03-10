@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"gitlab.com/possumco/finance"
+)
 
 // BucketDefinition is the immutable core record of a sub-account (bucket).
 // Currency is set at creation and never changes; to hold a different currency
@@ -94,17 +98,16 @@ type BucketRuleSet struct {
 // It is never updated in place; each change creates a new record with
 // st_to set on the previous. All amounts are in the bucket's minor units.
 type BucketBalance struct {
-	BalanceID        ID         `json:"balance_id"`
-	BucketID         ID         `json:"bucket_id"`
-	AccountID        ID         `json:"account_id"`
-	StFrom           time.Time  `json:"st_from"`
-	StTo             *time.Time `json:"st_to,omitempty"` // nil = current balance
-	CurrentBalance   int64      `json:"current_balance"`   // posted balance including all settled entries
-	AvailableBalance int64      `json:"available_balance"` // current_balance − reserved_amount (+ overdraft if applicable)
-	ReservedAmount   int64      `json:"reserved_amount"`   // funds held against pending debits
-	AccruedInterest  int64      `json:"accrued_interest"`  // interest accrued but not yet posted to the ledger
-	AccruedFees      int64      `json:"accrued_fees"`      // fees accrued but not yet posted to the ledger
-	Currency         string     `json:"currency"` // denormalised from BucketDefinition
+	BalanceID        ID             `json:"balance_id"`
+	BucketID         ID             `json:"bucket_id"`
+	AccountID        ID             `json:"account_id"`
+	StFrom           time.Time      `json:"st_from"`
+	StTo             *time.Time     `json:"st_to,omitempty"`  // nil = current balance
+	CurrentBalance   finance.Money  `json:"current_balance"`  // posted balance including all settled entries
+	AvailableBalance finance.Money  `json:"available_balance"` // current_balance − reserved_amount (+ overdraft if applicable)
+	ReservedAmount   finance.Money  `json:"reserved_amount"`  // funds held against pending debits
+	AccruedInterest  finance.Money  `json:"accrued_interest"` // interest accrued but not yet posted to the ledger
+	AccruedFees      finance.Money  `json:"accrued_fees"`     // fees accrued but not yet posted to the ledger
 }
 
 // InterestTier defines the annual rate for a given balance range.

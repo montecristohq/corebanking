@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"gitlab.com/possumco/finance"
 	"gitlab.com/possumco/timer"
 
 	"gitlab.com/possumco/corebanking/model"
@@ -179,7 +180,7 @@ func (es *eodService) processBucket(
 		EoDConfigID:     req.EoDConfigID,
 		CutOffDatetime:  req.CutOffUTC,
 		OpeningBalance:  openingBalance,
-		ClosingBalance:  currentBal.CurrentBalance,
+		ClosingBalance:  currentBal.CurrentBalance.Amount(),
 		CreditCount:     creditCount,
 		CreditTotal:     creditTotal,
 		DebitCount:      debitCount,
@@ -199,17 +200,17 @@ func (es *eodService) processBucket(
 
 	// Transaction 2: update bucket balance with new accrued interest.
 	if accruedInterest != 0 {
+		curr := currentBal.CurrentBalance.Currency()
 		newBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         bucketDef.BucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
 			CurrentBalance:   currentBal.CurrentBalance,
-			AvailableBalance: model.AvailableBalance(currentBal.CurrentBalance, currentBal.ReservedAmount, 0),
+			AvailableBalance: finance.New(model.AvailableBalance(currentBal.CurrentBalance.Amount(), currentBal.ReservedAmount.Amount(), 0), curr),
 			ReservedAmount:   currentBal.ReservedAmount,
-			AccruedInterest:  currentBal.AccruedInterest + accruedInterest,
+			AccruedInterest:  finance.New(currentBal.AccruedInterest.Amount()+accruedInterest, curr),
 			AccruedFees:      currentBal.AccruedFees,
-			Currency:         bucketDef.Currency,
 		}
 		if err := func() error {
 			tx, err := db.BeginTx(ctx, nil)
@@ -282,7 +283,7 @@ func (es *eodService) runEoDSweeps(ctx context.Context, req RunEoDRequest) (int,
 			if balErr != nil {
 				continue
 			}
-			headroom := srcBal.AvailableBalance - defaultBucketReserve
+			headroom := srcBal.AvailableBalance.Amount() - defaultBucketReserve
 			if headroom <= 0 {
 				// No room above the reserve — skip this sweep.
 				continue
@@ -372,7 +373,7 @@ func (es *eodService) computeInterest(ctx context.Context, ver *model.BucketVers
 		return 0
 	}
 
-	balance := bal.CurrentBalance
+	balance := bal.CurrentBalance.Amount()
 	if balance <= 0 {
 		return 0
 	}

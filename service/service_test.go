@@ -39,6 +39,11 @@ func seedAccount(t *testing.T, svc *service.Services, currency string) (identity
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
 
+	curr, err := finance.Get(currency)
+	if err != nil {
+		t.Fatalf("unknown currency %s: %v", currency, err)
+	}
+
 	idRes, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
 		IdentityType: model.IdentityTypeNaturalPerson,
 		LegalName:    "Service Test User",
@@ -52,7 +57,7 @@ func seedAccount(t *testing.T, svc *service.Services, currency string) (identity
 		OwnerIdentityIDs: []model.ID{idRes.Identity.IdentityID},
 		OwnershipType:    model.OwnershipSole,
 		AccountName:      "Test",
-		Currency:         currency,
+		Currency:         curr,
 		PrincipalID:      p, CorrelationID: c,
 	})
 	if err != nil {
@@ -128,12 +133,13 @@ func TestAccountService_CreateStandingOrder(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	_, accountID, _ := seedAccount(t, svc, "GBP")
+	gbp, _ := finance.Get("GBP")
 
 	tomorrow := time.Now().UTC().AddDate(0, 0, 1)
 	o, err := svc.Account.CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
 		AccountID:    accountID,
 		AmountMinor:  1000_00,
-		Currency:     "GBP",
+		Currency:     gbp,
 		Frequency:    model.PayFreqMonthly,
 		FirstPayment: tomorrow,
 		PrincipalID:  model.NewID(),
@@ -152,10 +158,11 @@ func TestBucketService_CreateAndClose(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	bucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
-		Currency:   "GBP",
+		Currency:   gbp,
 		BucketName: "Savings",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
@@ -165,7 +172,6 @@ func TestBucketService_CreateAndClose(t *testing.T) {
 	}
 
 	// Fund and close.
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: bucket.BucketID,
 		Amount: finance.New(100_00, gbp), PrincipalID: p,
@@ -194,14 +200,14 @@ func TestLedgerService_PostTransferAndBalance(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		AccountID: accountID, Currency: gbp, BucketName: "S",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(500_00, gbp), PrincipalID: p,
@@ -220,8 +226,8 @@ func TestLedgerService_PostTransferAndBalance(t *testing.T) {
 	}
 
 	bal, _ := svc.Ledger.GetBalance(ctx, defaultBucketID)
-	if bal.CurrentBalance != 300_00 {
-		t.Errorf("default balance: got %d, want 30000", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 300_00 {
+		t.Errorf("default balance: got %d, want 30000", bal.CurrentBalance.Amount())
 	}
 }
 
@@ -229,10 +235,12 @@ func TestFXService_PublishAndGet(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
+	gbp, _ := finance.Get("GBP")
+	usd, _ := finance.Get("USD")
 
 	rate, err := svc.FX.PublishRate(ctx, service.PublishRateRequest{
-		BaseCurrency:  "GBP",
-		QuoteCurrency: "USD",
+		BaseCurrency:  gbp,
+		QuoteCurrency: usd,
 		MidRate:       1.25,
 		BuyRate:       1.24,
 		SellRate:      1.26,
@@ -261,9 +269,10 @@ func TestSweepService_CreateAndList(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		AccountID: accountID, Currency: gbp, BucketName: "S",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -353,14 +362,14 @@ func TestLedgerService_InsufficientFunds(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		AccountID: accountID, Currency: gbp, BucketName: "S",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	_, err := svc.Ledger.PostTransfer(ctx, service.PostTransferRequest{
 		AccountID:    accountID,
 		FromBucketID: defaultBucketID,
@@ -379,10 +388,12 @@ func TestFXService_CreateAndExecuteConversion(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
+	usd, _ := finance.Get("USD")
 
 	// Create USD bucket.
 	usdBucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "USD", BucketName: "USD",
+		AccountID: accountID, Currency: usd, BucketName: "USD",
 		TypeTraits: []model.BucketTypeTrait{model.TraitForeignCurrency},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -391,7 +402,6 @@ func TestFXService_CreateAndExecuteConversion(t *testing.T) {
 	}
 
 	// Fund GBP bucket.
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(5000_00, gbp), PrincipalID: p,
@@ -400,8 +410,8 @@ func TestFXService_CreateAndExecuteConversion(t *testing.T) {
 	// Publish rate.
 	now := time.Now().UTC()
 	svc.FX.PublishRate(ctx, service.PublishRateRequest{
-		BaseCurrency:  "GBP",
-		QuoteCurrency: "USD",
+		BaseCurrency:  gbp,
+		QuoteCurrency: usd,
 		MidRate:       1.25, BuyRate: 1.24, SellRate: 1.26,
 		Source:    model.FXProcessInternal,
 		ValidFrom: now.Add(-time.Hour), ValidTo: now.Add(time.Hour),
@@ -413,8 +423,8 @@ func TestFXService_CreateAndExecuteConversion(t *testing.T) {
 		InstructionType: model.FXInstrInterBucket,
 		SourceBucketID:  defaultBucketID,
 		TargetBucketID:  usdBucket.BucketID,
-		SourceCurrency:  "GBP",
-		TargetCurrency:  "USD",
+		SourceCurrency:  gbp,
+		TargetCurrency:  usd,
 		FixedSide:       model.FixedSideSource,
 		FixedAmount:     finance.New(1000_00, gbp),
 		FXProcess:       model.FXProcessInternal,
@@ -451,14 +461,14 @@ func TestSweepService_ExecuteSweep(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "S",
+		AccountID: accountID, Currency: gbp, BucketName: "S",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(1000_00, gbp), PrincipalID: p,
@@ -510,8 +520,8 @@ func TestBucketService_GetBalanceAndDefinition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.CurrentBalance != 0 {
-		t.Errorf("expected 0 balance, got %d", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 0 {
+		t.Errorf("expected 0 balance, got %d", bal.CurrentBalance.Amount())
 	}
 
 	def, err := svc.Bucket.GetDefinition(ctx, defaultBucketID)
@@ -572,9 +582,10 @@ func TestBucketService_ListBuckets(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, _ := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "S1",
+		AccountID: accountID, Currency: gbp, BucketName: "S1",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -822,14 +833,14 @@ func TestSweepService_FixedAmountSweep(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "Fixed",
+		AccountID: accountID, Currency: gbp, BucketName: "Fixed",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(2000_00, gbp), PrincipalID: p,
@@ -872,14 +883,14 @@ func TestSweepService_ExcessAboveSweep(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "Excess",
+		AccountID: accountID, Currency: gbp, BucketName: "Excess",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(3000_00, gbp), PrincipalID: p,
@@ -923,6 +934,7 @@ func TestEoDService_SweepOptimise(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Enable sweep optimise.
 	svc.Account.SetSweepOptimise(ctx, accountID, true, p, c)
@@ -932,7 +944,7 @@ func TestEoDService_SweepOptimise(t *testing.T) {
 	svc.Account.CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
 		AccountID:    accountID,
 		AmountMinor:  3000_00,
-		Currency:     "GBP",
+		Currency:     gbp,
 		Frequency:    model.PayFreqMonthly,
 		FirstPayment: tomorrow,
 		PrincipalID:  p,
@@ -941,7 +953,7 @@ func TestEoDService_SweepOptimise(t *testing.T) {
 
 	// Create savings bucket with sweep rule.
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "Opt",
+		AccountID: accountID, Currency: gbp, BucketName: "Opt",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -957,7 +969,6 @@ func TestEoDService_SweepOptimise(t *testing.T) {
 	})
 
 	// Fund default bucket with 5000.
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(5000_00, gbp), PrincipalID: p,
@@ -979,8 +990,8 @@ func TestEoDService_SweepOptimise(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.CurrentBalance != 3000_00 {
-		t.Errorf("default balance: got %d, want 300000", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 3000_00 {
+		t.Errorf("default balance: got %d, want 300000", bal.CurrentBalance.Amount())
 	}
 }
 
@@ -989,12 +1000,13 @@ func TestBucketService_CreateWithRuleSet(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, _ := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Create with an explicit rule set → exercises validateRuleSetForTraits.
 	rs := &model.BucketRuleSet{}
 	bucket, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:   accountID,
-		Currency:    "GBP",
+		Currency:    gbp,
 		BucketName:  "WithRuleSet",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		RuleSet:     rs,
@@ -1159,6 +1171,7 @@ func TestLedgerService_OriginRestriction(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Create bucket with origin restriction: only owner-transfer debits allowed.
 	rs := &model.BucketRuleSet{
@@ -1166,7 +1179,7 @@ func TestLedgerService_OriginRestriction(t *testing.T) {
 	}
 	restricted, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:   accountID,
-		Currency:    "GBP",
+		Currency:    gbp,
 		BucketName:  "Restricted",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		RuleSet:     rs,
@@ -1177,7 +1190,6 @@ func TestLedgerService_OriginRestriction(t *testing.T) {
 	}
 
 	// Fund the restricted bucket via a credit from default.
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(500_00, gbp), PrincipalID: p,
@@ -1223,14 +1235,14 @@ func TestSweepService_ToTargetSweep(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	savings, _, _ := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP", BucketName: "Target",
+		AccountID: accountID, Currency: gbp, BucketName: "Target",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
 
-	gbp, _ := finance.Get("GBP")
 	svc.Ledger.PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID: accountID, BucketID: defaultBucketID,
 		Amount: finance.New(5000_00, gbp), PrincipalID: p,
@@ -1274,12 +1286,13 @@ func TestBucketService_RuleSetValidationErrors(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, _ := seedAccount(t, svc, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// NOTICE_PERIOD without WithdrawalNoticeDays → error.
 	rs := &model.BucketRuleSet{}
 	_, _, err := svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:   accountID,
-		Currency:    "GBP",
+		Currency:    gbp,
 		BucketName:  "NoticeBad",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitNoticePeriod},
 		RuleSet:     rs,
@@ -1292,7 +1305,7 @@ func TestBucketService_RuleSetValidationErrors(t *testing.T) {
 	// FIXED_TERM without MaturityDate → error.
 	_, _, err = svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:   accountID,
-		Currency:    "GBP",
+		Currency:    gbp,
 		BucketName:  "FixedBad",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitFixedTerm},
 		RuleSet:     &model.BucketRuleSet{},
@@ -1305,7 +1318,7 @@ func TestBucketService_RuleSetValidationErrors(t *testing.T) {
 	// ESCROW without purpose/condition → error.
 	_, _, err = svc.Bucket.CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:   accountID,
-		Currency:    "GBP",
+		Currency:    gbp,
 		BucketName:  "EscrowBad",
 		TypeTraits:  []model.BucketTypeTrait{model.TraitEscrow},
 		RuleSet:     &model.BucketRuleSet{},
@@ -1634,6 +1647,7 @@ func TestAccountService_OpenJoint(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Create two identities.
 	id1, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
@@ -1650,7 +1664,7 @@ func TestAccountService_OpenJoint(t *testing.T) {
 		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
 		AccountName:      "Joint Account",
-		Currency:         "GBP",
+		Currency:         gbp,
 		PrincipalID:      p, CorrelationID: c,
 	})
 	if err != nil {
@@ -1673,7 +1687,7 @@ func TestAccountService_OpenJoint(t *testing.T) {
 	_, err = svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
-		AccountName:      "Bad Joint", Currency: "GBP",
+		AccountName:      "Bad Joint", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err == nil {
@@ -1688,7 +1702,7 @@ func TestAccountService_OpenJoint(t *testing.T) {
 	_, err = svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID, id3.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
-		AccountName:      "Bad Joint 3", Currency: "GBP",
+		AccountName:      "Bad Joint 3", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err == nil {
@@ -1700,6 +1714,7 @@ func TestAccountService_JointActivateBlockedUntilKYC(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Create two identities.
 	id1, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
@@ -1731,7 +1746,7 @@ func TestAccountService_JointActivateBlockedUntilKYC(t *testing.T) {
 	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
-		AccountName:      "Joint KYC Test", Currency: "GBP",
+		AccountName:      "Joint KYC Test", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err != nil {
@@ -1780,6 +1795,7 @@ func TestAccountService_ChangeOwners(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Create 3 identities.
 	createID := func(name string) model.ID {
@@ -1800,7 +1816,7 @@ func TestAccountService_ChangeOwners(t *testing.T) {
 	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{ownerA},
 		OwnershipType:    model.OwnershipMultiple,
-		AccountName:      "Multiple Account", Currency: "GBP",
+		AccountName:      "Multiple Account", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err != nil {
@@ -1931,6 +1947,7 @@ func TestAccountService_ChangeOwnersOnSoleOrJointFails(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
 		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Sole Owner",
@@ -1940,7 +1957,7 @@ func TestAccountService_ChangeOwnersOnSoleOrJointFails(t *testing.T) {
 	soleRes, err := svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID},
 		OwnershipType:    model.OwnershipSole,
-		AccountName:      "Sole", Currency: "GBP",
+		AccountName:      "Sole", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err != nil {
@@ -1967,6 +1984,7 @@ func TestAccountService_CloseAccount_JOINT(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
 		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Joint Owner 1",
@@ -1980,7 +1998,7 @@ func TestAccountService_CloseAccount_JOINT(t *testing.T) {
 	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID, id2Res.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
-		AccountName:      "Joint Close Test", Currency: "GBP",
+		AccountName:      "Joint Close Test", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err != nil {
@@ -2027,6 +2045,7 @@ func TestKYCService_MultiOwnerWorstCase(t *testing.T) {
 	svc := openServices(t)
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
 		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Pass Owner",
@@ -2040,7 +2059,7 @@ func TestKYCService_MultiOwnerWorstCase(t *testing.T) {
 	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID, id2Res.Identity.IdentityID},
 		OwnershipType:    model.OwnershipJoint,
-		AccountName:      "Joint Worst Case", Currency: "GBP",
+		AccountName:      "Joint Worst Case", Currency: gbp,
 		PrincipalID: p, CorrelationID: c,
 	})
 	if err != nil {

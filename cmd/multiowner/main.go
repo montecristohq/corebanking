@@ -161,7 +161,7 @@ func main() {
 		OwnershipType:    model.OwnershipMultiple,
 		AccountName:      "Founders Partnership Account",
 		ProductCode:      "PARTNERSHIP_CURRENT",
-		Currency:         "GBP",
+		Currency:         gbp,
 		PrincipalID:      principal,
 		CorrelationID:    correlation,
 	})
@@ -289,7 +289,7 @@ func main() {
 		log.Fatal("credit:", err)
 	}
 	bal, _ := bank.Ledger().GetBalance(ctx, defaultBucketID)
-	fmt.Printf("Client payment received; balance: £%.2f\n", float64(bal.CurrentBalance)/100)
+	fmt.Printf("Client payment received; balance: %s\n", bal.CurrentBalance.Format())
 
 	// Bob initiates account closure. Any current owner can close a MULTIPLE
 	// account. residualFundsAccountID records where remaining funds should go.

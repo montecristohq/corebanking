@@ -6,10 +6,21 @@ import (
 	"time"
 
 	"gitlab.com/possumco/dbstore"
+	"gitlab.com/possumco/finance"
 
 	"gitlab.com/possumco/corebanking/model"
 	"gitlab.com/possumco/corebanking/store/sqlstore"
 )
+
+// testGBP is a test helper that returns the GBP currency.
+func testGBP(t *testing.T) finance.Currency {
+	t.Helper()
+	gbp, err := finance.Get("GBP")
+	if err != nil {
+		t.Fatal("unknown currency: GBP")
+	}
+	return gbp
+}
 
 func openStore(t *testing.T) *sqlstore.Store {
 	t.Helper()
@@ -135,9 +146,15 @@ func TestInsertAndGetAccount(t *testing.T) {
 		TypeTraits: []model.BucketTypeTrait{model.TraitTransactional},
 		RuleSetID:  model.NewID(), ChainToken: "tok",
 	}
+	gbp := testGBP(t)
 	bal := &model.BucketBalance{
-		BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID,
-		StFrom: now, Currency: "GBP",
+		BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+		StFrom:           now,
+		CurrentBalance:   finance.New(0, gbp),
+		AvailableBalance: finance.New(0, gbp),
+		ReservedAmount:   finance.New(0, gbp),
+		AccruedInterest:  finance.New(0, gbp),
+		AccruedFees:      finance.New(0, gbp),
 	}
 
 	if err := s.InsertBucketRuleSet(ctx, &model.BucketRuleSet{RuleSetID: bv.RuleSetID, CreatedAt: now, CreatedBy: p}); err != nil {
@@ -276,7 +293,18 @@ func seedFullAccount(t *testing.T, s *sqlstore.Store) (idID, accountID, bucketID
 		seedOwners,
 		&model.BucketDefinition{BucketID: bucketID, AccountID: accountID, Currency: "GBP", IsDefault: true, OpenedAt: now, CreatedAt: now, CreatedBy: p},
 		&model.BucketVersion{VersionID: model.NewID(), BucketID: bucketID, BiTemporalRecord: model.BiTemporalRecord{VtFrom: now, StFrom: now, RecordedBy: p}, BucketName: "Default", BucketStatus: model.BucketStatusActive, TypeTraits: []model.BucketTypeTrait{model.TraitTransactional}, RuleSetID: rsID, ChainToken: "tok"},
-		&model.BucketBalance{BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID, StFrom: now, Currency: "GBP"},
+		func() *model.BucketBalance {
+			gbp, _ := finance.Get("GBP")
+			return &model.BucketBalance{
+				BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+				StFrom:           now,
+				CurrentBalance:   finance.New(0, gbp),
+				AvailableBalance: finance.New(0, gbp),
+				ReservedAmount:   finance.New(0, gbp),
+				AccruedInterest:  finance.New(0, gbp),
+				AccruedFees:      finance.New(0, gbp),
+			}
+		}(),
 	)
 	return idID, accountID, bucketID
 }
@@ -430,9 +458,15 @@ func TestInsertBucketAndGetDefinition(t *testing.T) {
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		RuleSetID:  rsID, ChainToken: "tok",
 	}
+	gbpForBucket := testGBP(t)
 	bal := &model.BucketBalance{
-		BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID,
-		StFrom: now, Currency: "GBP",
+		BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+		StFrom:           now,
+		CurrentBalance:   finance.New(0, gbpForBucket),
+		AvailableBalance: finance.New(0, gbpForBucket),
+		ReservedAmount:   finance.New(0, gbpForBucket),
+		AccruedInterest:  finance.New(0, gbpForBucket),
+		AccruedFees:      finance.New(0, gbpForBucket),
 	}
 	if err := s.InsertBucket(ctx, def, ver, bal); err != nil {
 		t.Fatalf("InsertBucket: %v", err)
@@ -517,18 +551,24 @@ func TestCurrentBucketBalanceAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.CurrentBalance != 0 {
-		t.Errorf("initial balance should be 0, got %d", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 0 {
+		t.Errorf("initial balance should be 0, got %d", bal.CurrentBalance.Amount())
 	}
 
+	gbpBal := testGBP(t)
 	now := model.Now()
 	tx, err := s.DB().BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	newBal := &model.BucketBalance{
-		BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID,
-		StFrom: now, CurrentBalance: 500_00, AvailableBalance: 500_00, Currency: "GBP",
+		BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+		StFrom:           now,
+		CurrentBalance:   finance.New(500_00, gbpBal),
+		AvailableBalance: finance.New(500_00, gbpBal),
+		ReservedAmount:   finance.New(0, gbpBal),
+		AccruedInterest:  finance.New(0, gbpBal),
+		AccruedFees:      finance.New(0, gbpBal),
 	}
 	if err := s.UpdateBucketBalance(ctx, tx, newBal); err != nil {
 		tx.Rollback()
@@ -540,8 +580,8 @@ func TestCurrentBucketBalanceAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.CurrentBalance != 500_00 {
-		t.Errorf("balance: got %d, want 50000", got.CurrentBalance)
+	if got.CurrentBalance.Amount() != 500_00 {
+		t.Errorf("balance: got %d, want 50000", got.CurrentBalance.Amount())
 	}
 
 	bals, err := s.AccountBucketBalances(ctx, accountID)
@@ -1010,9 +1050,15 @@ func TestLedgerPostTransactionAndGet(t *testing.T) {
 		StFrom:          now,
 		ChainToken:      "tok",
 	}
+	gbpTx := testGBP(t)
 	newBal := &model.BucketBalance{
-		BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID,
-		StFrom: now, CurrentBalance: 100_00, AvailableBalance: 100_00, Currency: "GBP",
+		BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+		StFrom:           now,
+		CurrentBalance:   finance.New(100_00, gbpTx),
+		AvailableBalance: finance.New(100_00, gbpTx),
+		ReservedAmount:   finance.New(0, gbpTx),
+		AccruedInterest:  finance.New(0, gbpTx),
+		AccruedFees:      finance.New(0, gbpTx),
 	}
 
 	if err := s.PostTransaction(ctx, tx, []*model.LedgerEntry{entry}, []*model.BucketBalance{newBal}); err != nil {
@@ -1162,9 +1208,15 @@ func TestUpdateTransactionStatusAndMarkReversed(t *testing.T) {
 		OriginType: model.OriginExternalCredit, PrincipalID: p,
 		ValueDate: now, BookingDatetime: now, StFrom: now, ChainToken: "tok",
 	}
+	gbpRev := testGBP(t)
 	newBal := &model.BucketBalance{
-		BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID,
-		StFrom: now, CurrentBalance: 200_00, AvailableBalance: 200_00, Currency: "GBP",
+		BalanceID:        model.NewID(), BucketID: bucketID, AccountID: accountID,
+		StFrom:           now,
+		CurrentBalance:   finance.New(200_00, gbpRev),
+		AvailableBalance: finance.New(200_00, gbpRev),
+		ReservedAmount:   finance.New(0, gbpRev),
+		AccruedInterest:  finance.New(0, gbpRev),
+		AccruedFees:      finance.New(0, gbpRev),
 	}
 	s.PostTransaction(ctx, tx, []*model.LedgerEntry{entry}, []*model.BucketBalance{newBal})
 

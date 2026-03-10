@@ -41,6 +41,7 @@ func main() {
 
 	principal := model.NewID()
 	correlation := model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// ─── 1. Create identity ────────────────────────────────────────────────
 
@@ -96,7 +97,7 @@ func main() {
 		OwnerIdentityIDs: []model.ID{identityID},
 		AccountName:      "Jane Smith Current",
 		ProductCode:      "RETAIL_CURRENT",
-		Currency:         "GBP",
+		Currency:         gbp,
 		PrincipalID:      principal,
 		CorrelationID:    correlation,
 	})
@@ -118,7 +119,7 @@ func main() {
 	minBalance := int64(100_00) // £100.00
 	savingsBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
-		Currency:   "GBP",
+		Currency:   gbp,
 		BucketName: "Easy Access Savings",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		RuleSet: &model.BucketRuleSet{
@@ -136,7 +137,6 @@ func main() {
 
 	// ─── 5. Fund the account (external credit) ────────────────────────────
 
-	gbp, _ := finance.Get("GBP")
 	creditResult, err := bank.Ledger().PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:        accountID,
 		BucketID:         defaultBucketID,
@@ -174,8 +174,8 @@ func main() {
 
 	currentBal, _ := bank.Ledger().GetBalance(ctx, defaultBucketID)
 	savingsBal, _ := bank.Ledger().GetBalance(ctx, savingsBucket.BucketID)
-	fmt.Printf("Current account balance: £%.2f\n", float64(currentBal.CurrentBalance)/100)
-	fmt.Printf("Savings balance:         £%.2f\n", float64(savingsBal.CurrentBalance)/100)
+	fmt.Printf("Current account balance: %s\n", currentBal.CurrentBalance.Format())
+	fmt.Printf("Savings balance:         %s\n", savingsBal.CurrentBalance.Format())
 
 	// ─── 8. Run End-of-Day ────────────────────────────────────────────────
 

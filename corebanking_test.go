@@ -51,10 +51,15 @@ func testBank(t *testing.T) corebanking.Bank {
 }
 
 // seed creates an active account with the specified currency and returns its IDs.
-func seed(t *testing.T, b corebanking.Bank, currency string) (identityID, accountID, defaultBucketID model.ID) {
+func seed(t *testing.T, b corebanking.Bank, currencyCode string) (identityID, accountID, defaultBucketID model.ID) {
 	t.Helper()
 	ctx := context.Background()
 	p, c := model.NewID(), model.NewID()
+
+	curr, err := finance.Get(currencyCode)
+	if err != nil {
+		t.Fatalf("unknown currency: %s", currencyCode)
+	}
 
 	id, err := b.Identity().Create(ctx, service.CreateIdentityRequest{
 		IdentityType:  model.IdentityTypeNaturalPerson,
@@ -69,7 +74,7 @@ func seed(t *testing.T, b corebanking.Bank, currency string) (identityID, accoun
 	acct, err := b.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
 		AccountName:      "Test Account",
-		Currency:         currency,
+		Currency:         curr,
 		PrincipalID:      p,
 		CorrelationID:    c,
 	})
@@ -111,10 +116,11 @@ func Example_openAccount() {
 		panic(err)
 	}
 
+	gbpEx, _ := finance.Get("GBP")
 	acct, err := bank.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
 		AccountName:      "Alice Example Current",
-		Currency:         "GBP",
+		Currency:         gbpEx,
 		PrincipalID:      p,
 		CorrelationID:    model.NewID(),
 	})
@@ -142,6 +148,7 @@ func Example_postTransfer() {
 	defer bank.Close()
 
 	p, c := model.NewID(), model.NewID()
+	gbpPt, _ := finance.Get("GBP")
 
 	// Create identity and active account.
 	id, _ := bank.Identity().Create(ctx, service.CreateIdentityRequest{
@@ -153,7 +160,7 @@ func Example_postTransfer() {
 	acct, _ := bank.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
 		AccountName:      "Bob Current",
-		Currency:         "GBP",
+		Currency:         gbpPt,
 		PrincipalID:      p,
 		CorrelationID:    c,
 	})
@@ -173,7 +180,7 @@ func Example_postTransfer() {
 	// Create second bucket and transfer.
 	bucket2, _, _ := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpPt,
 		BucketName:    "Savings",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -217,10 +224,11 @@ func TestOpenAccount_PendingStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	gbpPending, _ := finance.Get("GBP")
 	acct, err := b.Account().Open(ctx, service.OpenAccountRequest{
 		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
 		AccountName:      "Test",
-		Currency:         "GBP",
+		Currency:         gbpPending,
 		PrincipalID:      p,
 		CorrelationID:    c,
 	})
@@ -266,8 +274,8 @@ func TestPostExternalCredit(t *testing.T) {
 	if result.Entry.AmountMinor != 500_00 {
 		t.Errorf("expected 50000, got %d", result.Entry.AmountMinor)
 	}
-	if result.NewBalance.CurrentBalance != 500_00 {
-		t.Errorf("expected balance 50000, got %d", result.NewBalance.CurrentBalance)
+	if result.NewBalance.CurrentBalance.Amount() != 500_00 {
+		t.Errorf("expected balance 50000, got %d", result.NewBalance.CurrentBalance.Amount())
 	}
 }
 
@@ -278,9 +286,10 @@ func TestPostTransfer_InsufficientFunds(t *testing.T) {
 	p, c := model.NewID(), model.NewID()
 
 	// Create target bucket.
+	gbpInsuf, _ := finance.Get("GBP")
 	target, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpInsuf,
 		BucketName:    "Target",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -320,9 +329,10 @@ func TestPostTransfer_BalancesUpdated(t *testing.T) {
 	})
 
 	// Create target.
+	gbpTarget, _ := finance.Get("GBP")
 	target, _, _ := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpTarget,
 		BucketName:    "Target",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -342,11 +352,11 @@ func TestPostTransfer_BalancesUpdated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if result.FromBalance.CurrentBalance != 600_00 {
-		t.Errorf("from balance: got %d, want 600_00", result.FromBalance.CurrentBalance)
+	if result.FromBalance.CurrentBalance.Amount() != 600_00 {
+		t.Errorf("from balance: got %d, want 600_00", result.FromBalance.CurrentBalance.Amount())
 	}
-	if result.ToBalance.CurrentBalance != 400_00 {
-		t.Errorf("to balance: got %d, want 400_00", result.ToBalance.CurrentBalance)
+	if result.ToBalance.CurrentBalance.Amount() != 400_00 {
+		t.Errorf("to balance: got %d, want 400_00", result.ToBalance.CurrentBalance.Amount())
 	}
 }
 
@@ -357,9 +367,10 @@ func TestCreateBucket_TraitValidation(t *testing.T) {
 	p, c := model.NewID(), model.NewID()
 
 	// SAVINGS + OVERDRAFT_ELIGIBLE is incompatible.
+	gbpTrait, _ := finance.Get("GBP")
 	_, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpTrait,
 		BucketName:    "Invalid",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings, model.TraitOverdraftEligible},
 		PrincipalID:   p,
@@ -381,10 +392,11 @@ func TestCreateBucket_MaxBucketsLimit(t *testing.T) {
 	_, accountID, _ := seed(t, b, "GBP")
 	p, c := model.NewID(), model.NewID()
 
+	gbpMax, _ := finance.Get("GBP")
 	// Default bucket = 1. Create one more (total = 2 = limit).
 	_, _, err = b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpMax,
 		BucketName:    "Second",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -397,7 +409,7 @@ func TestCreateBucket_MaxBucketsLimit(t *testing.T) {
 	// Third bucket should fail.
 	_, _, err = b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpMax,
 		BucketName:    "Third",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -415,9 +427,10 @@ func TestCloseBucket_Sweep(t *testing.T) {
 	p, c := model.NewID(), model.NewID()
 
 	// Create bucket, fund it, then close it.
+	gbpClose, _ := finance.Get("GBP")
 	bucket, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpClose,
 		BucketName:    "ToClose",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -458,8 +471,8 @@ func TestCloseBucket_Sweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.CurrentBalance != 500_00 {
-		t.Errorf("expected default balance 500_00 after sweep, got %d", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 500_00 {
+		t.Errorf("expected default balance 500_00 after sweep, got %d", bal.CurrentBalance.Amount())
 	}
 }
 
@@ -555,6 +568,9 @@ func TestFXConversion(t *testing.T) {
 	_, accountID, defaultBucketID := seed(t, b, "GBP")
 	p, c := model.NewID(), model.NewID()
 
+	gbpFX, _ := finance.Get("GBP")
+	usdFX, _ := finance.Get("USD")
+
 	// Fund GBP bucket.
 	b.Ledger().PostExternalCredit(ctx, service.PostExternalCreditRequest{
 		AccountID:   accountID,
@@ -566,7 +582,7 @@ func TestFXConversion(t *testing.T) {
 	// Create USD bucket.
 	usdBucket, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "USD",
+		Currency:      usdFX,
 		BucketName:    "USD",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitForeignCurrency},
 		PrincipalID:   p,
@@ -579,8 +595,8 @@ func TestFXConversion(t *testing.T) {
 	// Publish rate.
 	now := time.Now().UTC()
 	_, err = b.FX().PublishRate(ctx, service.PublishRateRequest{
-		BaseCurrency:  "GBP",
-		QuoteCurrency: "USD",
+		BaseCurrency:  gbpFX,
+		QuoteCurrency: usdFX,
 		MidRate:       1.25,
 		BuyRate:       1.24,
 		SellRate:      1.26,
@@ -594,15 +610,15 @@ func TestFXConversion(t *testing.T) {
 
 	// Create and execute conversion.
 	conv, err := b.FX().CreateConversion(ctx, service.CreateConversionRequest{
-		AccountID:        accountID,
-		InstructionType:  model.FXInstrInterBucket,
-		SourceBucketID:   defaultBucketID,
-		TargetBucketID:   usdBucket.BucketID,
-		SourceCurrency:   "GBP",
-		TargetCurrency:   "USD",
-		FixedSide:   model.FixedSideSource,
-		FixedAmount: money(1000_00, "GBP"), // £1000
-		FXProcess:   model.FXProcessInternal,
+		AccountID:       accountID,
+		InstructionType: model.FXInstrInterBucket,
+		SourceBucketID:  defaultBucketID,
+		TargetBucketID:  usdBucket.BucketID,
+		SourceCurrency:  gbpFX,
+		TargetCurrency:  usdFX,
+		FixedSide:       model.FixedSideSource,
+		FixedAmount:     money(1000_00, "GBP"), // £1000
+		FXProcess:       model.FXProcessInternal,
 	})
 	if err != nil {
 		t.Fatal("create conversion:", err)
@@ -629,8 +645,8 @@ func TestFXConversion(t *testing.T) {
 
 	// GBP bucket should be reduced.
 	gbpBal, _ := b.Ledger().GetBalance(ctx, defaultBucketID)
-	if gbpBal.CurrentBalance != 9000_00 {
-		t.Errorf("GBP balance: got %d, want 900000", gbpBal.CurrentBalance)
+	if gbpBal.CurrentBalance.Amount() != 9000_00 {
+		t.Errorf("GBP balance: got %d, want 900000", gbpBal.CurrentBalance.Amount())
 	}
 }
 
@@ -709,8 +725,8 @@ func TestReverseEntry(t *testing.T) {
 
 	// Balance should be back to 0.
 	bal, _ := b.Ledger().GetBalance(ctx, bucketID)
-	if bal.CurrentBalance != 0 {
-		t.Errorf("balance after reversal: got %d, want 0", bal.CurrentBalance)
+	if bal.CurrentBalance.Amount() != 0 {
+		t.Errorf("balance after reversal: got %d, want 0", bal.CurrentBalance.Amount())
 	}
 }
 
@@ -752,9 +768,10 @@ func TestSweepRule_EoD(t *testing.T) {
 	p, c := model.NewID(), model.NewID()
 
 	// Create savings bucket.
+	gbpSweep, _ := finance.Get("GBP")
 	savings, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "GBP",
+		Currency:      gbpSweep,
 		BucketName:    "Savings",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID:   p,
@@ -816,11 +833,11 @@ func TestSweepRule_EoD(t *testing.T) {
 	defaultBal, _ := b.Ledger().GetBalance(ctx, defaultBucketID)
 	savingsBal, _ := b.Ledger().GetBalance(ctx, savings.BucketID)
 
-	if defaultBal.CurrentBalance != 5_000_00 {
-		t.Errorf("default balance: got %d, want 500000", defaultBal.CurrentBalance)
+	if defaultBal.CurrentBalance.Amount() != 5_000_00 {
+		t.Errorf("default balance: got %d, want 500000", defaultBal.CurrentBalance.Amount())
 	}
-	if savingsBal.CurrentBalance != 5_000_00 {
-		t.Errorf("savings balance: got %d, want 500000", savingsBal.CurrentBalance)
+	if savingsBal.CurrentBalance.Amount() != 5_000_00 {
+		t.Errorf("savings balance: got %d, want 500000", savingsBal.CurrentBalance.Amount())
 	}
 }
 
@@ -833,8 +850,9 @@ func TestEoD_SweepPriorityOrder(t *testing.T) {
 	p, c := model.NewID(), model.NewID()
 
 	// Create two savings buckets.
+	gbpPrio, _ := finance.Get("GBP")
 	s1, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP",
+		AccountID: accountID, Currency: gbpPrio,
 		BucketName: "Savings1", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -842,7 +860,7 @@ func TestEoD_SweepPriorityOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP",
+		AccountID: accountID, Currency: gbpPrio,
 		BucketName: "Savings2", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -900,11 +918,11 @@ func TestEoD_SweepPriorityOrder(t *testing.T) {
 	}
 	s1Bal, _ := b.Ledger().GetBalance(ctx, s1.BucketID)
 	s2Bal, _ := b.Ledger().GetBalance(ctx, s2.BucketID)
-	if s1Bal.CurrentBalance != 100_00 {
-		t.Errorf("s1 balance: got %d, want 10000", s1Bal.CurrentBalance)
+	if s1Bal.CurrentBalance.Amount() != 100_00 {
+		t.Errorf("s1 balance: got %d, want 10000", s1Bal.CurrentBalance.Amount())
 	}
-	if s2Bal.CurrentBalance != 100_00 {
-		t.Errorf("s2 balance: got %d, want 10000", s2Bal.CurrentBalance)
+	if s2Bal.CurrentBalance.Amount() != 100_00 {
+		t.Errorf("s2 balance: got %d, want 10000", s2Bal.CurrentBalance.Amount())
 	}
 }
 
@@ -915,6 +933,7 @@ func TestEoD_SweepOptimise_ReservesForObligations(t *testing.T) {
 	ctx := context.Background()
 	_, accountID, defaultBucketID := seed(t, b, "GBP")
 	p, c := model.NewID(), model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// Enable sweep optimisation.
 	if err := b.Account().SetSweepOptimise(ctx, accountID, true, p, c); err != nil {
@@ -927,7 +946,7 @@ func TestEoD_SweepOptimise_ReservesForObligations(t *testing.T) {
 	_, err := b.Account().CreateStandingOrder(ctx, service.CreateStandingOrderRequest{
 		AccountID:    accountID,
 		AmountMinor:  3_000_00, // £3,000 obligation
-		Currency:     "GBP",
+		Currency:     gbp,
 		Frequency:    model.PayFreqMonthly,
 		FirstPayment: tomorrow,
 		PrincipalID:  p,
@@ -939,7 +958,7 @@ func TestEoD_SweepOptimise_ReservesForObligations(t *testing.T) {
 
 	// Create a savings bucket.
 	savings, _, err := b.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
-		AccountID: accountID, Currency: "GBP",
+		AccountID: accountID, Currency: gbp,
 		BucketName: "Savings", TypeTraits: []model.BucketTypeTrait{model.TraitSavings},
 		PrincipalID: p, CorrelationID: c,
 	})
@@ -980,12 +999,12 @@ func TestEoD_SweepOptimise_ReservesForObligations(t *testing.T) {
 
 	// Default bucket must retain at least £3,000 (the standing order obligation).
 	defaultBal, _ := b.Ledger().GetBalance(ctx, defaultBucketID)
-	if defaultBal.CurrentBalance < 3_000_00 {
-		t.Errorf("default balance should be >= 300000 (SO reserve), got %d", defaultBal.CurrentBalance)
+	if defaultBal.CurrentBalance.Amount() < 3_000_00 {
+		t.Errorf("default balance should be >= 300000 (SO reserve), got %d", defaultBal.CurrentBalance.Amount())
 	}
 	// Some amount should have swept to savings (£5,000 - £3,000 = £2,000).
 	savingsBal, _ := b.Ledger().GetBalance(ctx, savings.BucketID)
-	if savingsBal.CurrentBalance != 2_000_00 {
-		t.Errorf("savings balance: got %d, want 200000", savingsBal.CurrentBalance)
+	if savingsBal.CurrentBalance.Amount() != 2_000_00 {
+		t.Errorf("savings balance: got %d, want 200000", savingsBal.CurrentBalance.Amount())
 	}
 }

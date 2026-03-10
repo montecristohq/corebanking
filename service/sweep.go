@@ -202,14 +202,15 @@ func (ss *sweepService) ExecuteSweep(ctx context.Context, req ExecuteSweepReques
 		if rule.FXProcess != nil {
 			fxProc = *rule.FXProcess
 		}
+		tgtCurr, _ := finance.Get(tgtDef.Currency)
 		convReq, err := ss.svc.FX.CreateConversion(ctx, CreateConversionRequest{
 			AccountID:             rule.AccountID,
 			TriggeringInstruction: rule.RuleID,
 			InstructionType:       model.FXInstrSweep,
 			SourceBucketID:        sourceBucketID,
 			TargetBucketID:        targetBucketID,
-			SourceCurrency:        srcDef.Currency,
-			TargetCurrency:        tgtDef.Currency,
+			SourceCurrency:        srcCurr,
+			TargetCurrency:        tgtCurr,
 			FixedSide:             model.FixedSideSource,
 			FixedAmount:           finance.New(sweepAmount, srcCurr),
 			FXProcess:             fxProc,
@@ -273,7 +274,7 @@ func (ss *sweepService) ListExecutions(ctx context.Context, accountID model.ID) 
 // calculateSweepAmount determines how much to sweep based on the rule's AmountType.
 // Returns (amount, skipReason) — if amount is 0, the sweep is skipped.
 func (ss *sweepService) calculateSweepAmount(rule *model.SweepRuleDefinition, srcBal *model.BucketBalance) (int64, string) {
-	available := srcBal.AvailableBalance
+	available := srcBal.AvailableBalance.Amount()
 	if available <= 0 {
 		return 0, "no available balance to sweep"
 	}

@@ -19,8 +19,8 @@ type fxService struct {
 
 // PublishRateRequest carries the data for publishing a new FX rate.
 type PublishRateRequest struct {
-	BaseCurrency    string          // ISO-4217 base currency (e.g. "GBP")
-	QuoteCurrency   string          // ISO-4217 quote currency (e.g. "EUR")
+	BaseCurrency    finance.Currency // base currency (e.g. GBP)
+	QuoteCurrency   finance.Currency // quote currency (e.g. EUR)
 	MidRate         float64         // mid-market rate (base units of quote per one unit of base)
 	BuyRate         float64         // rate at which the institution buys base currency
 	SellRate        float64         // rate at which the institution sells base currency
@@ -40,7 +40,7 @@ func (fs *fxService) PublishRate(ctx context.Context, req PublishRateRequest) (*
 	default:
 	}
 
-	if req.BaseCurrency == req.QuoteCurrency {
+	if req.BaseCurrency.Code == req.QuoteCurrency.Code {
 		return nil, fmt.Errorf("base and quote currencies must differ")
 	}
 	if req.ValidFrom.IsZero() || req.ValidTo.IsZero() || !req.ValidTo.After(req.ValidFrom) {
@@ -50,8 +50,8 @@ func (fs *fxService) PublishRate(ctx context.Context, req PublishRateRequest) (*
 	now := model.Now()
 	rate := &model.FXRateRecord{
 		RateID:          model.NewID(),
-		BaseCurrency:    req.BaseCurrency,
-		QuoteCurrency:   req.QuoteCurrency,
+		BaseCurrency:    req.BaseCurrency.Code,
+		QuoteCurrency:   req.QuoteCurrency.Code,
 		MidRate:         req.MidRate,
 		BuyRate:         req.BuyRate,
 		SellRate:        req.SellRate,
@@ -80,8 +80,8 @@ type CreateConversionRequest struct {
 	InstructionType       model.FXInstructionType // type of instruction triggering the conversion
 	SourceBucketID        model.ID                // bucket from which funds are debited (source currency)
 	TargetBucketID        model.ID                // bucket to which funds are credited (target currency)
-	SourceCurrency        string                  // ISO-4217 source currency code
-	TargetCurrency        string                  // ISO-4217 target currency code
+	SourceCurrency        finance.Currency        // source currency
+	TargetCurrency        finance.Currency        // target currency
 	FixedSide             model.FixedSide         // whether SOURCE or TARGET amount is fixed
 	FixedAmount           finance.Money           // amount on the fixed side (currency embedded)
 	FXProcess             model.FXProcess         // execution process (LIVE_RATE, QUOTED_ACCEPTED, etc.)
@@ -104,8 +104,8 @@ func (fs *fxService) CreateConversion(ctx context.Context, req CreateConversionR
 		InstructionType:       req.InstructionType,
 		SourceBucketID:        req.SourceBucketID,
 		TargetBucketID:        req.TargetBucketID,
-		SourceCurrency:        req.SourceCurrency,
-		TargetCurrency:        req.TargetCurrency,
+		SourceCurrency:        req.SourceCurrency.Code,
+		TargetCurrency:        req.TargetCurrency.Code,
 		FixedSide:             req.FixedSide,
 		FixedAmountMinor:      req.FixedAmount.Amount(),
 		FXProcess:             req.FXProcess,

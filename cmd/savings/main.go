@@ -33,6 +33,7 @@ func main() {
 
 	principal := model.NewID()
 	correlation := model.NewID()
+	gbp, _ := finance.Get("GBP")
 
 	// ─── Setup: identity + account ────────────────────────────────────────
 
@@ -50,7 +51,7 @@ func main() {
 		OwnerIdentityIDs: []model.ID{idResult.Identity.IdentityID},
 		AccountName:      "Robert Chen Savings",
 		ProductCode:      "SAVINGS_PLATFORM",
-		Currency:         "GBP",
+		Currency:         gbp,
 		PrincipalID:      principal,
 		CorrelationID:    correlation,
 	})
@@ -63,8 +64,6 @@ func main() {
 	if err := bank.Account().ActivateAccount(ctx, accountID, principal, correlation); err != nil {
 		log.Fatal(err)
 	}
-
-	gbp, _ := finance.Get("GBP")
 
 	// Fund the default bucket.
 	_, err = bank.Ledger().PostExternalCredit(ctx, service.PostExternalCreditRequest{
@@ -83,7 +82,7 @@ func main() {
 	noticeDays := 90
 	noticeBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
-		Currency:   "GBP",
+		Currency:   gbp,
 		BucketName: "90-Day Notice Account",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings, model.TraitNoticePeriod},
 		RuleSet: &model.BucketRuleSet{
@@ -120,7 +119,7 @@ func main() {
 	maturityDate := time.Now().UTC().AddDate(1, 0, 0)
 	fixedTermBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:  accountID,
-		Currency:   "GBP",
+		Currency:   gbp,
 		BucketName: "12-Month Fixed Term",
 		TypeTraits: []model.BucketTypeTrait{model.TraitSavings, model.TraitFixedTerm},
 		RuleSet: &model.BucketRuleSet{
@@ -179,9 +178,10 @@ func main() {
 
 	// ─── 4. FX bucket (USD savings) ───────────────────────────────────────
 
+	usd, _ := finance.Get("USD")
 	fxBucket, _, err := bank.Bucket().CreateBucket(ctx, service.CreateBucketRequest{
 		AccountID:     accountID,
-		Currency:      "USD",
+		Currency:      usd,
 		BucketName:    "USD Savings",
 		TypeTraits:    []model.BucketTypeTrait{model.TraitSavings, model.TraitForeignCurrency},
 		DisplayOrder:  3,
@@ -196,8 +196,8 @@ func main() {
 	// Publish a GBP/USD rate.
 	now := time.Now().UTC()
 	_, err = bank.FX().PublishRate(ctx, service.PublishRateRequest{
-		BaseCurrency:  "GBP",
-		QuoteCurrency: "USD",
+		BaseCurrency:  gbp,
+		QuoteCurrency: usd,
 		MidRate:       1.2650,
 		BuyRate:       1.2620,
 		SellRate:      1.2680,
@@ -218,8 +218,8 @@ func main() {
 		InstructionType:       model.FXInstrInterBucket,
 		SourceBucketID:        defaultBucketID,
 		TargetBucketID:        fxBucket.BucketID,
-		SourceCurrency:        "GBP",
-		TargetCurrency:        "USD",
+		SourceCurrency:        gbp,
+		TargetCurrency:        usd,
 		FixedSide:             model.FixedSideSource,
 		FixedAmount:           finance.New(5_000_00, gbp), // £5,000.00
 		FXProcess:             model.FXProcessInternal,
@@ -269,7 +269,6 @@ func main() {
 		if ver, err := bank.Bucket().CurrentVersion(ctx, b.BucketID); err == nil {
 			name = ver.BucketName
 		}
-		fmt.Printf("  %-30s %s %12.2f\n", name, b.Currency,
-			float64(bal.CurrentBalance)/100)
+		fmt.Printf("  %-30s %s\n", name, bal.CurrentBalance.Format())
 	}
 }

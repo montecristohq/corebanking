@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gitlab.com/possumco/dbstore"
+	"gitlab.com/possumco/finance"
 
 	"gitlab.com/possumco/corebanking/model"
 )
@@ -212,8 +213,8 @@ func insertBucketBalance(ctx context.Context, tx *sql.Tx, b *model.BucketBalance
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)`),
 		b.BalanceID, b.BucketID, b.AccountID,
 		dbstore.NewTimestamp(b.StFrom), dbstore.TimestampPtr(b.StTo),
-		b.CurrentBalance, b.AvailableBalance, b.ReservedAmount,
-		b.AccruedInterest, b.AccruedFees, b.Currency,
+		b.CurrentBalance.Amount(), b.AvailableBalance.Amount(), b.ReservedAmount.Amount(),
+		b.AccruedInterest.Amount(), b.AccruedFees.Amount(), b.CurrentBalance.Currency().Code,
 	)
 	return err
 }
@@ -401,11 +402,13 @@ func scanBucketBalance(row *sql.Row) (*model.BucketBalance, error) {
 	var b model.BucketBalance
 	var stTo sql.NullString
 	var stFrom string
+	var currStr string
+	var currentBal, availBal, reserved, accruedInt, accruedFees int64
 	if err := row.Scan(
 		&b.BalanceID, &b.BucketID, &b.AccountID,
 		&stFrom, &stTo,
-		&b.CurrentBalance, &b.AvailableBalance, &b.ReservedAmount,
-		&b.AccruedInterest, &b.AccruedFees, &b.Currency,
+		&currentBal, &availBal, &reserved,
+		&accruedInt, &accruedFees, &currStr,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("bucket_balance %w", errNotFound)
@@ -414,6 +417,12 @@ func scanBucketBalance(row *sql.Row) (*model.BucketBalance, error) {
 	}
 	b.StFrom, _ = dbstore.ParseTimestamp(stFrom)
 	b.StTo = dbstore.NullableTimestamp(stTo)
+	curr, _ := finance.Get(currStr)
+	b.CurrentBalance = finance.New(currentBal, curr)
+	b.AvailableBalance = finance.New(availBal, curr)
+	b.ReservedAmount = finance.New(reserved, curr)
+	b.AccruedInterest = finance.New(accruedInt, curr)
+	b.AccruedFees = finance.New(accruedFees, curr)
 	return &b, nil
 }
 
@@ -448,16 +457,24 @@ func (s *Store) AccountBucketBalances(ctx context.Context, accountID string) ([]
 		var b model.BucketBalance
 		var stTo sql.NullString
 		var stFrom string
+		var currStr string
+		var currentBal, availBal, reserved, accruedInt, accruedFees int64
 		if err := rows.Scan(
 			&b.BalanceID, &b.BucketID, &b.AccountID,
 			&stFrom, &stTo,
-			&b.CurrentBalance, &b.AvailableBalance, &b.ReservedAmount,
-			&b.AccruedInterest, &b.AccruedFees, &b.Currency,
+			&currentBal, &availBal, &reserved,
+			&accruedInt, &accruedFees, &currStr,
 		); err != nil {
 			return nil, err
 		}
 		b.StFrom, _ = dbstore.ParseTimestamp(stFrom)
 		b.StTo = dbstore.NullableTimestamp(stTo)
+		curr, _ := finance.Get(currStr)
+		b.CurrentBalance = finance.New(currentBal, curr)
+		b.AvailableBalance = finance.New(availBal, curr)
+		b.ReservedAmount = finance.New(reserved, curr)
+		b.AccruedInterest = finance.New(accruedInt, curr)
+		b.AccruedFees = finance.New(accruedFees, curr)
 		balances = append(balances, &b)
 	}
 	return balances, rows.Err()

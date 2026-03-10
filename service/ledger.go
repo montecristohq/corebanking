@@ -112,6 +112,7 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		if fromDef.Currency != currencyCode || toDef.Currency != currencyCode {
 			return fmt.Errorf("currency mismatch: use FXService for cross-currency transfers")
 		}
+		fromCurr := req.Amount.Currency()
 
 		// Validate rule set constraints on source bucket.
 		if err := ls.validateDebit(ctx, tx, fromDef, fromVer, fromBal, req); err != nil {
@@ -126,8 +127,8 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		amountMinor := req.Amount.Amount()
 
 		// Compute new balances.
-		newFromBalance := fromBal.CurrentBalance - amountMinor
-		newToBalance := toBal.CurrentBalance + amountMinor
+		newFromBalance := fromBal.CurrentBalance.Amount() - amountMinor
+		newToBalance := toBal.CurrentBalance.Amount() + amountMinor
 
 		// Determine overdraft headroom for source.
 		var overdraftLimit int64
@@ -137,7 +138,7 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 				overdraftLimit = oc.AuthorisedLimit
 			}
 		}
-		newFromAvailable := model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, overdraftLimit)
+		newFromAvailable := model.AvailableBalance(newFromBalance, fromBal.ReservedAmount.Amount(), overdraftLimit)
 		if newFromAvailable < 0 {
 			return fmt.Errorf("INSUFFICIENT_FUNDS: available balance %d after transfer", newFromAvailable)
 		}
@@ -155,11 +156,11 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 		creditID := model.NewID()
 
 		// Compute chain tokens for the two ledger entries.
-		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, amountMinor, fromBal.CurrentBalance, newFromBalance)
+		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, amountMinor, fromBal.CurrentBalance.Amount(), newFromBalance)
 		if err != nil {
 			return fmt.Errorf("debit chain: %w", err)
 		}
-		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, amountMinor, toBal.CurrentBalance, newToBalance)
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, amountMinor, toBal.CurrentBalance.Amount(), newToBalance)
 		if err != nil {
 			return fmt.Errorf("credit chain: %w", err)
 		}
@@ -187,7 +188,7 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 			Currency:         currencyCode,
 			OriginType:       req.OriginType,
 			PrincipalID:      req.PrincipalID,
-			BalanceBefore:    fromBal.CurrentBalance,
+			BalanceBefore:    fromBal.CurrentBalance.Amount(),
 			BalanceAfter:     newFromBalance,
 			ValueDate:        req.ValueDate,
 			BookingDatetime:  now,
@@ -209,7 +210,7 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 			Currency:         currencyCode,
 			OriginType:       req.OriginType,
 			PrincipalID:      req.PrincipalID,
-			BalanceBefore:    toBal.CurrentBalance,
+			BalanceBefore:    toBal.CurrentBalance.Amount(),
 			BalanceAfter:     newToBalance,
 			ValueDate:        req.ValueDate,
 			BookingDatetime:  now,
@@ -221,29 +222,28 @@ func (ls *ledgerService) PostTransfer(ctx context.Context, req PostTransferReque
 			ChainToken:       creditToken,
 		}
 
+		toCurr := toBal.CurrentBalance.Currency()
 		newFromBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         req.FromBucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newFromBalance,
-			AvailableBalance: newFromAvailable,
+			CurrentBalance:   finance.New(newFromBalance, fromCurr),
+			AvailableBalance: finance.New(newFromAvailable, fromCurr),
 			ReservedAmount:   fromBal.ReservedAmount,
 			AccruedInterest:  fromBal.AccruedInterest,
 			AccruedFees:      fromBal.AccruedFees,
-			Currency:         fromDef.Currency,
 		}
 		newToBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         req.ToBucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newToBalance,
-			AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
+			CurrentBalance:   finance.New(newToBalance, toCurr),
+			AvailableBalance: finance.New(model.AvailableBalance(newToBalance, toBal.ReservedAmount.Amount(), 0), toCurr),
 			ReservedAmount:   toBal.ReservedAmount,
 			AccruedInterest:  toBal.AccruedInterest,
 			AccruedFees:      toBal.AccruedFees,
-			Currency:         toDef.Currency,
 		}
 
 		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
@@ -331,36 +331,28 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 		if err != nil {
 			return fmt.Errorf("get source balance: %w", err)
 		}
-		fromDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.FromBucketID)
-		if err != nil {
-			return fmt.Errorf("get source bucket: %w", err)
-		}
 
 		toBal, err := ls.svc.store.CurrentBucketBalanceTx(ctx, tx, req.ToBucketID)
 		if err != nil {
 			return fmt.Errorf("get target balance: %w", err)
 		}
-		toDef, err := ls.svc.store.GetBucketDefinitionTx(ctx, tx, req.ToBucketID)
-		if err != nil {
-			return fmt.Errorf("get target bucket: %w", err)
-		}
 
-		newFromBalance := fromBal.CurrentBalance - sourceMinor
-		newToBalance := toBal.CurrentBalance + targetMinor
+		newFromBalance := fromBal.CurrentBalance.Amount() - sourceMinor
+		newToBalance := toBal.CurrentBalance.Amount() + targetMinor
 
 		if newFromBalance < 0 {
-			return fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance, sourceMinor)
+			return fmt.Errorf("INSUFFICIENT_FUNDS: source balance %d < debit %d", fromBal.CurrentBalance.Amount(), sourceMinor)
 		}
 
 		txID := model.NewID()
 		debitID := model.NewID()
 		creditID := model.NewID()
 
-		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, sourceMinor, fromBal.CurrentBalance, newFromBalance)
+		debitToken, err := ls.computeLedgerChain(ctx, tx, req.FromBucketID, debitID, txID, model.EntryDebit, sourceMinor, fromBal.CurrentBalance.Amount(), newFromBalance)
 		if err != nil {
 			return fmt.Errorf("debit chain: %w", err)
 		}
-		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, targetMinor, toBal.CurrentBalance, newToBalance)
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.ToBucketID, creditID, txID, model.EntryCredit, targetMinor, toBal.CurrentBalance.Amount(), newToBalance)
 		if err != nil {
 			return fmt.Errorf("credit chain: %w", err)
 		}
@@ -388,7 +380,7 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 			Currency:        sourceCurrency,
 			OriginType:      model.OriginFXConversionLeg,
 			PrincipalID:     req.PrincipalID,
-			BalanceBefore:   fromBal.CurrentBalance,
+			BalanceBefore:   fromBal.CurrentBalance.Amount(),
 			BalanceAfter:    newFromBalance,
 			ValueDate:       now,
 			BookingDatetime: now,
@@ -408,7 +400,7 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 			Currency:        targetCurrency,
 			OriginType:      model.OriginFXConversionLeg,
 			PrincipalID:     req.PrincipalID,
-			BalanceBefore:   toBal.CurrentBalance,
+			BalanceBefore:   toBal.CurrentBalance.Amount(),
 			BalanceAfter:    newToBalance,
 			ValueDate:       now,
 			BookingDatetime: now,
@@ -419,29 +411,29 @@ func (ls *ledgerService) PostFXTransfer(ctx context.Context, req PostFXTransferR
 			ChainToken:      creditToken,
 		}
 
+		fxFromCurr := req.SourceAmount.Currency()
+		fxToCurr := req.TargetAmount.Currency()
 		newFromBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         req.FromBucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newFromBalance,
-			AvailableBalance: model.AvailableBalance(newFromBalance, fromBal.ReservedAmount, 0),
+			CurrentBalance:   finance.New(newFromBalance, fxFromCurr),
+			AvailableBalance: finance.New(model.AvailableBalance(newFromBalance, fromBal.ReservedAmount.Amount(), 0), fxFromCurr),
 			ReservedAmount:   fromBal.ReservedAmount,
 			AccruedInterest:  fromBal.AccruedInterest,
 			AccruedFees:      fromBal.AccruedFees,
-			Currency:         fromDef.Currency,
 		}
 		newToBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         req.ToBucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newToBalance,
-			AvailableBalance: model.AvailableBalance(newToBalance, toBal.ReservedAmount, 0),
+			CurrentBalance:   finance.New(newToBalance, fxToCurr),
+			AvailableBalance: finance.New(model.AvailableBalance(newToBalance, toBal.ReservedAmount.Amount(), 0), fxToCurr),
 			ReservedAmount:   toBal.ReservedAmount,
 			AccruedInterest:  toBal.AccruedInterest,
 			AccruedFees:      toBal.AccruedFees,
-			Currency:         toDef.Currency,
 		}
 
 		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
@@ -544,7 +536,7 @@ func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExterna
 		}
 
 		// Check max balance.
-		newBalance := currentBal.CurrentBalance + creditAmountMinor
+		newBalance := currentBal.CurrentBalance.Amount() + creditAmountMinor
 		if ruleSet, err := ls.svc.store.GetBucketRuleSetTx(ctx, tx, bucketVer.RuleSetID); err == nil {
 			if ruleSet.MaxBalance != nil && newBalance > *ruleSet.MaxBalance {
 				return fmt.Errorf("credit would exceed max_balance")
@@ -554,7 +546,7 @@ func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExterna
 		txID := model.NewID()
 		creditID := model.NewID()
 
-		creditToken, err := ls.computeLedgerChain(ctx, tx, req.BucketID, creditID, txID, model.EntryCredit, creditAmountMinor, currentBal.CurrentBalance, newBalance)
+		creditToken, err := ls.computeLedgerChain(ctx, tx, req.BucketID, creditID, txID, model.EntryCredit, creditAmountMinor, currentBal.CurrentBalance.Amount(), newBalance)
 		if err != nil {
 			return fmt.Errorf("credit chain: %w", err)
 		}
@@ -582,7 +574,7 @@ func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExterna
 			Currency:         creditCurrencyCode,
 			OriginType:       model.OriginExternalCredit,
 			PrincipalID:      req.PrincipalID,
-			BalanceBefore:    currentBal.CurrentBalance,
+			BalanceBefore:    currentBal.CurrentBalance.Amount(),
 			BalanceAfter:     newBalance,
 			ValueDate:        req.ValueDate,
 			BookingDatetime:  now,
@@ -592,17 +584,17 @@ func (ls *ledgerService) PostExternalCredit(ctx context.Context, req PostExterna
 			ChainToken:       creditToken,
 		}
 
+		creditCurr := req.Amount.Currency()
 		newBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         req.BucketID,
 			AccountID:        req.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newBalance,
-			AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
+			CurrentBalance:   finance.New(newBalance, creditCurr),
+			AvailableBalance: finance.New(model.AvailableBalance(newBalance, currentBal.ReservedAmount.Amount(), 0), creditCurr),
 			ReservedAmount:   currentBal.ReservedAmount,
 			AccruedInterest:  currentBal.AccruedInterest,
 			AccruedFees:      currentBal.AccruedFees,
-			Currency:         bucketDef.Currency,
 		}
 
 		if err := ls.svc.store.PostTransactionInTx(ctx, tx, t,
@@ -683,15 +675,15 @@ func (ls *ledgerService) ReverseEntry(ctx context.Context, originalEntryID, prin
 
 		var newBalance int64
 		if reversalType == model.EntryCredit {
-			newBalance = currentBal.CurrentBalance + orig.AmountMinor
+			newBalance = currentBal.CurrentBalance.Amount() + orig.AmountMinor
 		} else {
-			newBalance = currentBal.CurrentBalance - orig.AmountMinor
+			newBalance = currentBal.CurrentBalance.Amount() - orig.AmountMinor
 		}
 
 		reversalID := model.NewID()
 		txID := model.NewID()
 
-		reversalToken, err := ls.computeLedgerChain(ctx, tx, orig.BucketID, reversalID, txID, reversalType, orig.AmountMinor, currentBal.CurrentBalance, newBalance)
+		reversalToken, err := ls.computeLedgerChain(ctx, tx, orig.BucketID, reversalID, txID, reversalType, orig.AmountMinor, currentBal.CurrentBalance.Amount(), newBalance)
 		if err != nil {
 			return fmt.Errorf("reversal chain: %w", err)
 		}
@@ -706,7 +698,7 @@ func (ls *ledgerService) ReverseEntry(ctx context.Context, originalEntryID, prin
 			Currency:        orig.Currency,
 			OriginType:      model.OriginCorrection,
 			PrincipalID:     principalID,
-			BalanceBefore:   currentBal.CurrentBalance,
+			BalanceBefore:   currentBal.CurrentBalance.Amount(),
 			BalanceAfter:    newBalance,
 			ValueDate:       now,
 			BookingDatetime: now,
@@ -729,17 +721,17 @@ func (ls *ledgerService) ReverseEntry(ctx context.Context, originalEntryID, prin
 		settledAt := now
 		revTx.SettledAt = &settledAt
 
+		reversalCurr := currentBal.CurrentBalance.Currency()
 		newBal := &model.BucketBalance{
 			BalanceID:        model.NewID(),
 			BucketID:         orig.BucketID,
 			AccountID:        orig.AccountID,
 			StFrom:           now,
-			CurrentBalance:   newBalance,
-			AvailableBalance: model.AvailableBalance(newBalance, currentBal.ReservedAmount, 0),
+			CurrentBalance:   finance.New(newBalance, reversalCurr),
+			AvailableBalance: finance.New(model.AvailableBalance(newBalance, currentBal.ReservedAmount.Amount(), 0), reversalCurr),
 			ReservedAmount:   currentBal.ReservedAmount,
 			AccruedInterest:  currentBal.AccruedInterest,
 			AccruedFees:      currentBal.AccruedFees,
-			Currency:         orig.Currency,
 		}
 
 		if err := ls.svc.store.PostTransactionInTx(ctx, tx, revTx,
