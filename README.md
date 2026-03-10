@@ -4,9 +4,11 @@
 
 A Go implementation of a core banking platform.
 
-The implementation provides the domain services, persistence layer, and tamper-evident audit infrastructure needed to model retail savings and current accounts in accordance with the [Core Banking Account Specification](docs/core_banking_spec.md) (v1.2.0).
+The implementation provides the domain services, persistence layer, and tamper-evident audit infrastructure needed to model retail savings and current accounts in accordance with the [Core Banking Account Specification](docs/core_banking_spec.md) (v1.3.0).
 
-Specifically it provides the management features for creating and operating accounts which comprise multiple buckets (and containing at least one, the *default bucket*), in which each bucket can have specific traits (e.g. savings accounts, credit accounts etc.), sometimes referred to as pots of jars.  The default bucket is used to provide external interactions (receive/pay money etc.) and any additional buckets are internal only.
+Specifically it provides the management features for creating and operating accounts which comprise multiple buckets (and containing at least one, the *default bucket*), in which each bucket can have specific traits (e.g. savings accounts, credit accounts etc.), sometimes referred to as pots or jars. The default bucket is used to provide external interactions (receive/pay money etc.) and any additional buckets are internal only.
+
+Accounts support three ownership models: **SOLE** (one owner, fixed), **JOINT** (two owners, fixed), and **MULTIPLE** (one or more owners, mutable). For JOINT and MULTIPLE accounts the account's usability level is derived from the worst-case KYC state across all current owners — adding an owner with a pending review immediately restricts the account until their review completes.
 
 ## Overview
 
@@ -17,6 +19,7 @@ The platform manages the full lifecycle of banking identities, accounts, and the
 ```bash
 cmd/
   compliance/   — compliance & KYC demo scenario
+  multiowner/   — MULTIPLE ownership account lifecycle demo
   retail/       — retail current account demo scenario
   savings/      — savings account with FX conversion demo scenario
 
@@ -68,9 +71,10 @@ erDiagram
     kyc_record ||--o{ kyc_check : "checks"
 
     account ||--o{ account_version : "versioned"
+    account ||--o{ account_owner : "owners"
     account ||--o{ account_usability_state : "usability"
     account ||--o{ standing_order : "payments"
-    identity ||--o{ account : "owns"
+    identity ||--o{ account_owner : "owns"
 
     account ||--o{ bucket_definition : "contains"
     bucket_definition ||--o{ bucket_version : "versioned"
@@ -94,8 +98,8 @@ erDiagram
 | Service | Responsibility |
 | --- | --- |
 | **Identity** | Create and update natural-person / legal-entity identities; address management; KYC-triggered name-change workflow; ECDSA chain verification |
-| **Account** | Open accounts with a default bucket; activate / close; sweep-optimise flag; standing-order management; account usability state |
-| **KYC** | Initiate and complete KYC reviews per jurisdiction; record individual checks; compute aggregate usability level (FULL → BLOCKED) |
+| **Account** | Open accounts (SOLE/JOINT/MULTIPLE) with a default bucket; activate / close; change owners (MULTIPLE); sweep-optimise flag; standing-order management; account usability state |
+| **KYC** | Initiate and complete KYC reviews per jurisdiction; record individual checks; compute aggregate usability level (FULL → BLOCKED); `RecomputeUsability` re-derives account usability from the worst-case KYC state across all current owners |
 | **Bucket** | Create non-default buckets with composable traits; enforce rule-set constraints; close buckets with residual-balance sweep |
 | **Ledger** | Post transfers, external credits, FX legs, and reversals; per-bucket tamper-evident chain hashes; debit validation (origin, limits, FIXED_TERM lock) |
 | **FX** | Publish exchange rates; create and execute inter-bucket FX conversions |
@@ -112,6 +116,8 @@ erDiagram
 
 **EoD sweep optimisation** — when `SweepOptimise` is enabled on an account, the EoD sweep reserves the default bucket's next-day standing-order and direct-debit obligations before sweeping any excess to savings buckets, preventing inadvertent payment failures.
 
+**Multi-owner accounts** — `OwnershipType` is fixed at account creation: `SOLE` (1 owner), `JOINT` (2 owners, immutable), or `MULTIPLE` (N ≥ 1 owners, mutable). For JOINT and MULTIPLE accounts usability is always the worst-case across all current owners' KYC states. `ChangeOwners` atomically adds and removes owners in a single transaction and automatically triggers `RecomputeUsability`. An owner may remove themselves (self-removal) as long as at least one other owner is added in the same call. `CloseAccount` accepts a `ResidualFundsAccountID` referencing the external account that should receive remaining funds, and atomically closes all owner records with the account.
+
 **Ledger atomicity / TOCTOU prevention** — every ledger-mutating operation (`PostTransfer`, `PostFXTransfer`, `PostExternalCredit`, `ReverseEntry`) performs all balance reads, rule-set validation, chain-token computation, and writes inside a **single database transaction**. This eliminates the time-of-check/time-of-use race where a concurrent operation could alter a balance or bucket version between the read that validated the transfer and the write that applied it. `ReverseEntry` additionally combines the reversal post and the `MarkEntryReversed` update into that same transaction so the two steps cannot diverge. See [`tech_docs/services/ledger/`](tech_docs/services/ledger/) for full details.
 
 **finance.Money** — all externally visible monetary amounts use `gitlab.com/possumco/finance.Money` (amount + currency in one value). The persistence layer stores the constituent `amount_minor` and `currency` columns separately.
@@ -119,9 +125,10 @@ erDiagram
 ## Running the demos
 
 ```bash
-go run ./cmd/retail      # retail current account scenario
-go run ./cmd/savings     # savings + FX conversion scenario
-go run ./cmd/compliance  # identity / KYC compliance scenario
+go run ./cmd/retail       # retail current account scenario
+go run ./cmd/savings      # savings + FX conversion scenario
+go run ./cmd/compliance   # identity / KYC compliance scenario
+go run ./cmd/multiowner   # MULTIPLE ownership, KYC gating, ownership transfer
 ```
 
 ## Testing
@@ -157,4 +164,4 @@ Detailed service and data-model documentation lives in [`tech_docs/`](tech_docs/
 - [`tech_docs/services/eod/`](tech_docs/services/eod/) — end-of-day processing, interest accrual
 - [`tech_docs/data_model/`](tech_docs/data_model/) — physical data model, table definitions, data dictionary
 
-The authoritative domain specification is [`docs/core_banking_spec.md`](docs/core_banking_spec.md).
+The authoritative domain specification is [`docs/core_banking_spec.md`](docs/core_banking_spec.md) (v1.3.0).

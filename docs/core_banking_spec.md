@@ -1,11 +1,11 @@
 # Core Banking Account Specification
 ## Multi-Bucket Account Model — Reference and Operational Data Architecture
 
-**Version:** 1.2.0  
-**Status:** Draft  
-**Domain:** Core Banking — Account Management  
-**Jurisdiction Reference:** UK Open Banking / FCA Framework (adaptable to other jurisdictions)  
-**Supersedes:** v1.1.0
+**Version:** 1.3.0
+**Status:** Draft
+**Domain:** Core Banking — Account Management
+**Jurisdiction Reference:** UK Open Banking / FCA Framework (adaptable to other jurisdictions)
+**Supersedes:** v1.2.0
 
 ---
 
@@ -16,6 +16,7 @@
 | 1.0.0 | 2026-03 | Initial specification |
 | 1.1.0 | 2026-03 | Multi-address/multi-jurisdiction KYC; trigger rule engine; account usability conditions |
 | 1.2.0 | 2026-03 | Reference/operational data separation; bi-temporal history throughout; Default Bucket immutability; identity mutability with KYC triggers; composable bucket types; BucketRuleSet extended; FXConversionRequest decoupled from ledger; sweep rules with policy engine and history; account End-of-Day cut-off for interest/fee calculation |
+| 1.3.0 | 2026-03 | Multi-owner account support: SOLE/JOINT/MULTIPLE ownership types; AccountOwner table; KYC-gated usability derived from worst-case across all current owners; ChangeOwners atomic operation; ResidualFundsAccountID on account version at closure; updated lifecycle, events, error codes, and data model |
 
 ---
 
@@ -30,6 +31,8 @@
 7. [KYC History and Status](#7-kyc-history-and-status)
 8. [KYC Review Trigger Engine](#8-kyc-review-trigger-engine)
 9. [Account Reference Data](#9-account-reference-data)
+   - 9.4 [Account Ownership Model](#94-account-ownership-model)
+   - 9.5 [Ownership Change Operations](#95-ownership-change-operations)
 10. [Account Usability Conditions](#10-account-usability-conditions)
 11. [External Account Identification](#11-external-account-identification)
 12. [Account End-of-Day Cut-Off](#12-account-end-of-day-cut-off)
@@ -92,6 +95,7 @@ This boundary is enforced throughout:
 - **Externalised sweep policy**: Sweep rules may be either explicit (defined by the owner) or policy-driven (selecting from institution-defined policies such as interest maximisation). Both explicit rules and policy selections are versioned and auditable.
 - **End-of-Day cut-off**: Each account has a defined End-of-Day (EoD) cut-off time that determines which transactions fall into a given business day, governing interest accrual, fee calculation, and balance snapshots.
 - **FX decoupled from ledger**: `FXConversionRequest` records are stored independently of ledger entries. Ledger entries reference conversion requests; the conversion detail is not embedded in the transaction.
+- **Multi-owner accounts with KYC-gated usability**: Accounts may be SOLE, JOINT (exactly 2 owners), or MULTIPLE (N ≥ 1 owners). For JOINT and MULTIPLE accounts, usability is derived from the worst-case KYC state across all current owners. A single owner with a pending or failed review immediately constrains the whole account. Ownership changes on MULTIPLE accounts are atomic and trigger immediate usability recomputation.
 
 ---
 
@@ -647,14 +651,16 @@ The Account core record holds only immutable facts. All mutable configuration is
 
 ```
 Account {                              // Reference data; core record immutable
-  account_id:       UUID              // Immutable surrogate key
-  owner_identity_id: UUID             // FK → Identity.identity_id; immutable
+  account_id:        UUID             // Immutable surrogate key
+  ownership_type:    OwnershipType    // SOLE | JOINT | MULTIPLE; immutable after creation
   default_bucket_id: UUID             // FK → BucketDefinition.bucket_id; immutable; see Section 16
-  opened_at:        DateTime          // Immutable
-  created_at:       DateTime
-  created_by:       UUID
+  opened_at:         DateTime         // Immutable
+  created_at:        DateTime
+  created_by:        UUID
 }
 ```
+
+Owners are not stored on the `Account` core record. Instead, a separate `AccountOwner` table holds the full set of current and historical owners (Section 9.4). The `OwnershipType` is fixed at account creation and determines which ownership rules apply for the lifetime of the account.
 
 ### 9.2 AccountVersion — Mutable Account Configuration
 
@@ -665,12 +671,14 @@ AccountVersion {                       // Reference data; bi-temporal
   // BiTemporalRecord fields
   vt_from, vt_to, st_from, st_to, recorded_by, record_reason
 
-  account_name:     String            // As presented externally; changes trigger CoP update
-  account_status:   AccountStatus     // PENDING | ACTIVE | RESTRICTED | DORMANT | CLOSED
-  address_id:       UUID              // FK → Address.address_id; defines account jurisdiction
-  product_code:     String
-  eod_config_id:    UUID              // FK → EndOfDayConfig; see Section 12
-  closed_at:        DateTime?
+  account_name:               String       // As presented externally; changes trigger CoP update
+  account_status:             AccountStatus  // PENDING | ACTIVE | RESTRICTED | DORMANT | CLOSED
+  address_id:                 UUID         // FK → Address.address_id; defines account jurisdiction
+  product_code:               String
+  eod_config_id:              UUID         // FK → EndOfDayConfig; see Section 12
+  closed_at:                  DateTime?
+  residual_funds_account_id:  UUID?        // External account to receive residual funds on closure;
+                                           // null until account is CLOSED; set by CloseAccount
 }
 ```
 
@@ -687,6 +695,130 @@ RESTRICTED  → CLOSED       (Regulatory closure)
 ACTIVE      → CLOSED       (Customer request; all buckets at zero)
 DORMANT     → CLOSED       (Dormancy escalation)
 ```
+
+### 9.4 Account Ownership Model
+
+#### 9.4.1 OwnershipType
+
+| OwnershipType | Owners | Owner Set Mutable? | Who May Close |
+|---|---|---|---|
+| `SOLE` | Exactly 1 | No | The sole owner |
+| `JOINT` | Exactly 2 | No | Either owner |
+| `MULTIPLE` | N ≥ 1 | Yes (via `ChangeOwners`) | Any current owner |
+
+`OwnershipType` is set at account creation and **never changes**. Changing the ownership model requires closing the existing account and opening a new one.
+
+#### 9.4.2 AccountOwner — System-Time Versioned Ownership Record
+
+`AccountOwner` records are **system-time only** (no valid time). Each record represents one ownership tenure: the period between when an owner was added (`st_from`) and when they were removed (`st_to`). `st_to IS NULL` means the owner is currently active.
+
+```
+AccountOwner {                         // System-time versioned; one record per tenure
+  owner_record_id:            UUID     // Immutable surrogate key
+  account_id:                 UUID     // FK → Account.account_id
+  identity_id:                UUID     // FK → Identity.identity_id
+  st_from:                    DateTime // When this owner was added
+  st_to:                      DateTime? // When this owner was removed; null = currently active
+
+  // Add audit
+  add_initiated_by_owner:     UUID     // identity_id of the owner who requested the add
+                                       // (empty for accounts opened with multiple initial owners)
+  added_by:                   UUID     // principal_id of the executing actor (may be support staff)
+  add_reason:                 String
+
+  // Remove audit (null while owner is active)
+  remove_initiated_by_owner:  UUID?    // identity_id of the owner who requested removal
+  removed_by:                 UUID?    // principal_id of the executing actor
+  remove_reason:              String?
+}
+```
+
+**Cardinality rules:**
+- For `SOLE` accounts: exactly 1 `AccountOwner` record with `st_to IS NULL` at all times.
+- For `JOINT` accounts: exactly 2 `AccountOwner` records with `st_to IS NULL` at all times.
+- For `MULTIPLE` accounts: ≥ 1 `AccountOwner` record with `st_to IS NULL` at all times.
+- When an account is `CLOSED`, all `AccountOwner` records are closed (`st_to` set) atomically with the closing `AccountVersion`.
+
+#### 9.4.3 KYC Gating for Multi-Owner Accounts
+
+For **SOLE** accounts, usability evaluation considers only the single owner's KYC state (existing behaviour — see Section 10).
+
+For **JOINT** and **MULTIPLE** accounts, usability is the **worst-case** level derived by evaluating every current owner's KYC state independently and taking the most restrictive result. Formally:
+
+```
+usability_level = min_ordinal(
+  evaluate_owner_kyc(owner)
+  for each AccountOwner where account_id = this AND st_to IS NULL
+)
+```
+
+Where `evaluate_owner_kyc(owner)` applies the same logic as the single-owner case (Section 10.2–10.3): it checks each jurisdiction linked to the owner's addresses and returns a usability level.
+
+**Consequence**: Adding a new owner whose KYC review is `IN_PROGRESS` immediately downgrads the account's usability (typically to `INBOUND_ONLY`). The account's full usability is only restored once that owner's KYC reaches `PASS` or `PASS_WITH_CONDITIONS`.
+
+**Activation**: For JOINT and MULTIPLE accounts, `ActivateAccount` does not force `FULL_ACCESS` directly. It calls `RecomputeUsability`, which evaluates all current owners' KYC states and sets the level accordingly. A JOINT account activated before either owner has passed KYC will not reach `FULL_ACCESS` until both have passed.
+
+---
+
+### 9.5 Ownership Change Operations
+
+Ownership changes apply only to **MULTIPLE** accounts. SOLE and JOINT accounts have fixed owner sets; attempting to change owners on these returns `OWNERSHIP_CHANGE_NOT_PERMITTED`.
+
+#### 9.5.1 ChangeOwnersRequest
+
+```
+ChangeOwnersRequest {
+  account_id:           UUID
+  add_identity_ids:     UUID[]     // Identities to add as owners; may be empty
+  remove_identity_ids:  UUID[]     // Current owners to remove; may be empty
+  initiated_by_owner_id: UUID      // Must be a current owner; the owner requesting the change
+  principal_id:         UUID       // Executing actor (may be support staff; recorded separately)
+  correlation_id:       UUID
+  change_reason:        String
+}
+```
+
+At least one of `add_identity_ids` or `remove_identity_ids` must be non-empty.
+
+#### 9.5.2 Validation Rules
+
+| Rule | Error Code |
+|---|---|
+| `account.ownership_type ≠ MULTIPLE` | `OWNERSHIP_CHANGE_NOT_PERMITTED` |
+| `account_status` not in `{ACTIVE, RESTRICTED}` | `ACCOUNT_NOT_ACTIVE` |
+| `initiated_by_owner_id` is not a current owner | `INITIATOR_NOT_AN_OWNER` |
+| `initiated_by_owner_id` appears in `add_identity_ids` | `INITIATOR_IN_ADD_LIST` |
+| Any identity appears in both `add_identity_ids` and `remove_identity_ids` | `IDENTITY_IN_BOTH_LISTS` |
+| Any identity in `remove_identity_ids` is not a current owner | `NOT_AN_OWNER` |
+| Any identity in `add_identity_ids` is already a current owner | `ALREADY_AN_OWNER` |
+| `len(current_owners) - len(removes) + len(adds) < 1` | `WOULD_REMOVE_ALL_OWNERS` |
+
+Note: `initiated_by_owner_id` **may** appear in `remove_identity_ids` — an owner may remove themselves as part of a batch change (self-removal). The `WOULD_REMOVE_ALL_OWNERS` check ensures the result of a self-removal still leaves at least one owner.
+
+#### 9.5.3 Execution (Atomic Transaction)
+
+```
+ChangeOwners execution:
+
+1. Read current owners (inside transaction).
+2. Apply validation rules (Section 9.5.2).
+3. Removes first: for each identity in remove_identity_ids,
+     close AccountOwner record (st_to = now,
+       remove_initiated_by_owner = initiated_by_owner_id,
+       removed_by = principal_id,
+       remove_reason = change_reason).
+4. Then adds: for each identity in add_identity_ids,
+     insert new AccountOwner record (st_from = now,
+       add_initiated_by_owner = initiated_by_owner_id,
+       added_by = principal_id,
+       add_reason = change_reason).
+5. Commit transaction.
+6. RecomputeUsability — re-derives usability from the new owner set's KYC states.
+7. Emit AccountOwnerRemoved event for each removed identity.
+8. Emit AccountOwnerAdded event for each added identity.
+```
+
+Removes always execute before adds within the same transaction, so a "replace owner A with owner B" change never temporarily violates the ≥1 owner constraint.
 
 ---
 
@@ -711,6 +843,8 @@ AccountUsabilityState {                // Operational; derived; persisted for ef
 
 ### 10.2 Minimum Conditions for Any Access
 
+For **SOLE** accounts (single owner), the following conditions are evaluated for that owner:
+
 ```
 CONDITION_A: Latest KYCRecord for identity primary jurisdiction → outcome IN (PASS, PASS_WITH_CONDITIONS) AND next_review_due > today
 CONDITION_B: Latest KYCRecord for account jurisdiction → outcome IN (PASS, PASS_WITH_CONDITIONS) AND next_review_due > today
@@ -720,6 +854,25 @@ CONDITION_E: No urgency window expired without resolution
 ```
 
 If the identity and account share the same jurisdiction, one `KYCRecord` satisfies both A and B.
+
+For **JOINT** and **MULTIPLE** accounts, conditions A–E are evaluated independently for **every current owner**. The resulting usability level for each owner is computed individually; the account's `AccountUsabilityState` is set to the most restrictive result across all owners:
+
+```
+account_usability = min_ordinal(
+  evaluate_conditions_A_to_E(owner)
+  for each current AccountOwner
+)
+```
+
+This means:
+- A single owner with an `IN_PROGRESS` KYC review restricts the whole account to `INBOUND_ONLY`.
+- A single `SANCTIONED` owner blocks the whole account regardless of other owners.
+- The account reaches `FULL_ACCESS` only when every current owner satisfies all conditions at FULL level.
+
+`RecomputeUsability` is called automatically after:
+- `ActivateAccount` (for JOINT/MULTIPLE)
+- `ChangeOwners` (after every add/remove batch)
+- `CompleteKYCReview` when `recompute_usability = true` and an `account_id` is provided
 
 ### 10.3 Graduated Usability Levels
 
@@ -1765,12 +1918,14 @@ This supports regulatory explainability obligations (e.g. FCA BCOBS, consumer du
 
 ```
 if origin_type == OWNER_TRANSFER or BUCKET_CLOSURE_SWEEP:
-  assert authenticated_principal.identity_id == account.owner_identity_id
+  assert authenticated_principal.identity_id IN current_owners(account)
   assert account.usability_level IN (FULL_ACCESS, LIMITED_ACCESS)
   assert auth_level >= AUTH_LEVEL_STANDARD
   if bucket.rule_set.requires_owner_auth:
     assert auth_level >= AUTH_LEVEL_MFA
 ```
+
+`current_owners(account)` returns the set of `identity_id` values from `AccountOwner` records where `account_id = account.account_id AND st_to IS NULL`. For SOLE accounts this is always a set of one. For JOINT and MULTIPLE accounts, any current owner may initiate inter-bucket transfers.
 
 Non-owner principals (including TPPs) attempting inter-bucket transfers are rejected with `AUTHORISATION_DENIED_OWNER_ONLY` and the attempt is logged as a security event.
 
@@ -1784,15 +1939,20 @@ Sweep rules execute as `SYSTEM` principal. The authorisation is the owner's act 
 
 ### 28.1 Account Opening
 
-1. `Identity` created (or existing identity referenced).
-2. Primary address set; `IdentityAddress` with `role = PRIMARY` created.
-3. KYC initiated for identity primary jurisdiction.
-4. `Account` core record created; `AccountVersion` created with `status = PENDING`.
-5. Account address assigned; if different jurisdiction from identity primary, KYC for account jurisdiction also initiated.
-6. Default Bucket created: `BucketDefinition` (with `is_default = true`) and initial `BucketVersion`.
-7. Initial `BucketBalance` record created with all balances = 0.
-8. `EndOfDayConfig` assigned via `AccountVersion.eod_config_id`.
-9. Account transitions to `ACTIVE` when all Section 10 usability conditions are met.
+1. One or more `Identity` records created (or existing identities referenced) — one per intended owner.
+2. Primary address set on each identity; `IdentityAddress` with `role = PRIMARY` created.
+3. KYC initiated for each identity's primary jurisdiction.
+4. `Account` core record created with `ownership_type` set to the requested type:
+   - `SOLE` requires exactly 1 owner identity.
+   - `JOINT` requires exactly 2 owner identities.
+   - `MULTIPLE` requires ≥ 1 owner identities.
+5. One `AccountOwner` record created per owner identity (`st_from = now`, `add_initiated_by_owner = ""` for initial opening, `added_by = principal_id`).
+6. `AccountVersion` created with `status = PENDING`.
+7. Account address assigned; if different jurisdiction from any owner's primary, KYC for account jurisdiction also initiated.
+8. Default Bucket created: `BucketDefinition` (with `is_default = true`) and initial `BucketVersion`.
+9. Initial `BucketBalance` record created with all balances = 0.
+10. `EndOfDayConfig` assigned via `AccountVersion.eod_config_id`.
+11. Account transitions to `ACTIVE` via `ActivateAccount`. For SOLE accounts this forces `FULL_ACCESS`; for JOINT and MULTIPLE accounts `RecomputeUsability` is called and usability reflects the current KYC state of all owners.
 
 ### 28.2 Adding a Non-Default Bucket
 
@@ -1811,8 +1971,32 @@ See Section 5 for name changes, address additions, and primary address promotion
 
 ### 28.5 Account Closure
 
+#### CloseAccountRequest
+
 ```
-1. Owner or regulatory authority initiates account closure.
+CloseAccountRequest {
+  account_id:               UUID
+  initiated_by_owner_id:    UUID      // Must be a current owner
+  principal_id:             UUID      // Executing actor
+  correlation_id:           UUID
+  close_reason:             String
+  residual_funds_account_id: UUID     // External account to receive remaining funds; recorded
+                                      // for audit and downstream fund movement instructions
+  closure_payment_instruction: ClosurePaymentInstruction?  // Optional: direct payment details
+}
+```
+
+**Who may close:**
+- `SOLE` — the sole owner.
+- `JOINT` — either current owner.
+- `MULTIPLE` — any current owner.
+
+`initiated_by_owner_id` must be a current `AccountOwner` (i.e. present with `st_to IS NULL`).
+
+#### Closure Process
+
+```
+1. Validate: initiated_by_owner_id is a current owner.
 
 2. Validate: all non-default buckets have status = CLOSED or PENDING_CLOSURE.
    If not: initiate closure for each active non-default bucket (Section 18).
@@ -1821,26 +2005,36 @@ See Section 5 for name changes, address additions, and primary address promotion
 3. Once all non-default buckets are CLOSED:
    Default Bucket holds the total residual balance.
 
-4. Owner provides closure_payment_instruction {
-     counterparty_account: ExternalAccountRef
-     fx_process:           FXProcess?
-   }
+4. Atomic transaction:
+   a. Close all AccountOwner records for this account:
+        AccountOwner.st_to = now,
+        remove_initiated_by_owner = initiated_by_owner_id,
+        removed_by = principal_id,
+        remove_reason = "Account closed: " + close_reason
+   b. Insert new AccountVersion:
+        account_status = CLOSED,
+        closed_at = now,
+        residual_funds_account_id = request.residual_funds_account_id
+   c. Close the prior AccountVersion (vt_to = now).
+   d. All active SweepRuleDefinitions deactivated.
+   e. All active StandingOrder and DirectDebitMandate records closed.
 
-5. If Default Bucket currency ≠ counterparty currency:
-   FXConversionRequest created; FX quote obtained if process requires it.
-
-6. Outbound payment instruction submitted to payment scheme.
+5. If closure_payment_instruction provided:
+   If Default Bucket currency ≠ counterparty currency:
+     FXConversionRequest created; FX quote obtained if process requires it.
+   Outbound payment instruction submitted to payment scheme.
    LedgerEntry: DEBIT Default Bucket, origin_type = EXTERNAL_DEBIT, narrative = "Account closure"
+   On payment confirmation:
+     Default Bucket balance = 0.
+     BucketVersion updated: bucket_status = CLOSED.
 
-7. On payment confirmation:
-   Default Bucket balance = 0.
-   BucketVersion updated: bucket_status = CLOSED.
-   AccountVersion updated: account_status = CLOSED, closed_at = now.
-   All active SweepRuleDefinitions deactivated.
-   All active StandingOrder and DirectDebitMandate records closed.
-   AccountClosed event emitted.
+   Note: residual_funds_account_id is always recorded regardless of whether a
+   closure_payment_instruction is supplied. Actual fund movement is the
+   caller's responsibility; the field provides the audit reference.
 
-8. Records retained for statutory period (minimum 7 years UK AML).
+6. AccountClosed event emitted.
+
+7. Records retained for statutory period (minimum 7 years UK AML).
 ```
 
 ### 28.6 Dormancy
@@ -1877,7 +2071,7 @@ The system emits domain events for all significant state changes. All events car
 
 **KYC events:** `KYCReviewRequired`, `KYCReviewInitiated`, `KYCReviewCompleted`, `KYCDocumentSubmitted`, `KYCDocumentExpired`, `KYCJurisdictionRuleSetPublished`, `KYCTriggerRuleSetPublished`, `KYCTriggerFired`
 
-**Account events:** `AccountCreated`, `AccountStatusChanged`, `AccountUsabilityChanged`, `AccountAddressChanged`, `AccountClosed`
+**Account events:** `AccountCreated`, `AccountStatusChanged`, `AccountUsabilityChanged`, `AccountAddressChanged`, `AccountOwnerAdded`, `AccountOwnerRemoved`, `AccountClosed`
 
 **Bucket events:** `BucketCreated`, `BucketConfigurationChanged`, `BucketClosureInitiated`, `BucketClosed`, `BucketStatusChanged`
 
@@ -1928,7 +2122,8 @@ Identity (immutable core)
   ├── TaxIdentifier[] (bi-temporal)
   └── IdentityAddress[] (bi-temporal; links to Address)
 
-Account (immutable core)
+Account (immutable core; ownership_type fixed at creation)
+  ├── AccountOwner[] (system-time versioned; current and historical owners)
   ├── AccountVersion[] (bi-temporal; status, address, product, EoD config)
   ├── ExternalIdentifier[] (bi-temporal)
   ├── StandingOrder[] (bi-temporal)
@@ -1951,7 +2146,8 @@ KYCRecord (immutable once completed)
   ├── KYCCheck[] (immutable)
   └── KYCDocument[] (immutable)
 
-AccountUsabilityState (derived; system-time versioned)
+AccountOwner (system-time versioned; one record per owner tenure)
+AccountUsabilityState (derived; system-time versioned; worst-case across all current owners for JOINT/MULTIPLE)
 
 BucketBalance (system-time versioned; never in-place updated)
 DailyBalanceSnapshot (immutable; one per bucket per business day)
@@ -1963,7 +2159,7 @@ SweepExecution (immutable)
 ```
 
 **Key cardinality rules:**
-- One `Account` → exactly one `Identity` (owner; immutable)
+- One `Account` → one or more `AccountOwner` records with `st_to IS NULL` (SOLE: exactly 1; JOINT: exactly 2; MULTIPLE: ≥ 1)
 - One `Account` → exactly one `BucketDefinition` where `is_default = true` (immutable)
 - One `Identity` → exactly one active `IdentityAddress` with `role = PRIMARY`
 - One `Identity` → zero or more active `IdentityAddress` with `role = SECONDARY`
@@ -2011,6 +2207,14 @@ SweepExecution (immutable)
 | `SWEEP_BELOW_MINIMUM` | Sweep amount below `min_single_sweep` | Skip (logged as `SKIPPED`) |
 | `MAX_BUCKETS_REACHED` | `product.max_buckets` exceeded | Reject creation |
 | `BALANCE_NOT_ZERO_ON_CLOSE` | Bucket closure with non-zero balance (internal guard) | Should not occur; alert |
+| `OWNERSHIP_CHANGE_NOT_PERMITTED` | `ChangeOwners` attempted on a SOLE or JOINT account | Reject; explain immutability |
+| `INITIATOR_NOT_AN_OWNER` | `initiated_by_owner_id` is not a current owner | Reject |
+| `INITIATOR_IN_ADD_LIST` | `initiated_by_owner_id` appears in `add_identity_ids` | Reject |
+| `IDENTITY_IN_BOTH_LISTS` | Same identity in both `add_identity_ids` and `remove_identity_ids` | Reject |
+| `NOT_AN_OWNER` | Identity in `remove_identity_ids` is not a current owner | Reject |
+| `ALREADY_AN_OWNER` | Identity in `add_identity_ids` is already a current owner | Reject |
+| `WOULD_REMOVE_ALL_OWNERS` | Removal would leave zero owners | Reject; requires simultaneous add |
+| `WRONG_OWNER_COUNT_FOR_TYPE` | Owner list provided at opening violates SOLE/JOINT cardinality | Reject account opening |
 
 ---
 
@@ -2018,9 +2222,10 @@ SweepExecution (immutable)
 
 | Term | Definition |
 |---|---|
-| **Account** | The externally-visible banking account owned by an Identity; immutable core record |
+| **Account** | The externally-visible banking account; immutable core record with `ownership_type` |
+| **AccountOwner** | System-time versioned record of one owner's tenure on an account; holds full add/remove audit trail |
 | **Account Primary Jurisdiction** | The jurisdiction derived from `Account.address_id` |
-| **AccountUsabilityState** | Operational record of the account's current operational capability level |
+| **AccountUsabilityState** | Operational record of the account's current operational capability level; for JOINT/MULTIPLE accounts reflects worst-case across all current owners |
 | **AccountVersion** | Bi-temporal record of mutable account configuration |
 | **AER** | Annual Equivalent Rate |
 | **Bi-temporal** | Data model maintaining both valid time and system time for all mutable records |
@@ -2053,15 +2258,20 @@ SweepExecution (immutable)
 | **KYCTriggerRuleSet** | Versioned externalised rules defining when a KYC review must be initiated |
 | **LedgerEntry** | Immutable operational record of a single debit or credit to a bucket |
 | **MBA** | Multi-Bucket Account |
+| **MULTIPLE account** | An account with `ownership_type = MULTIPLE`: N ≥ 1 mutable owners; any current owner may initiate changes or close the account |
+| **JOINT account** | An account with `ownership_type = JOINT`: exactly 2 owners; owner set is fixed; either owner may close |
 | **Operational Data** | Data describing what the system has done and its current derived state (balances, history) |
 | **OBIE** | Open Banking Implementation Entity |
 | **Overdraft** | A negative balance in a bucket |
 | **PEP** | Politically Exposed Person |
 | **Reference Data** | Data describing configuration, rules, and identity — the shape of the system |
+| **RecomputeUsability** | Service operation that re-derives `AccountUsabilityState` from the current KYC status of all active owners; called after account activation, ownership changes, and KYC review completion |
+| **ResidualFundsAccountID** | External account reference stored on the closed `AccountVersion`, recording where remaining funds should be directed; actual fund movement is the caller's responsibility |
 | **SDD** | Simplified Due Diligence |
 | **SweepExecution** | Immutable operational record of a single sweep transaction |
 | **SweepPolicy** | Institution-defined policy algorithm for automated fund management |
 | **SweepRuleDefinition** | Bi-temporal reference record of an owner-configured or policy-based sweep rule |
+| **SOLE account** | An account with `ownership_type = SOLE`: exactly 1 owner; owner set is fixed; only that owner may close |
 | **System Time** | The time dimension recording when the system stored a fact |
 | **Valid Time** | The time dimension recording when a fact was true in the real world |
 | **Verification Level** | A named tier of KYC completeness granting specific operational permissions |
