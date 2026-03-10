@@ -41,8 +41,7 @@ Records an inbound payment from outside the system. Posts a DEBIT to a system co
 |---|---|---|---|
 | `AccountID` | model.ID | Yes | Owning account |
 | `BucketID` | model.ID | Yes | Destination bucket |
-| `AmountMinor` | int64 | Yes | Positive amount in minor units |
-| `Currency` | string | Yes | ISO-4217 |
+| `Amount` | finance.Money | Yes | Inbound amount with embedded currency; obtain via `finance.New(amountMinor, currency)` |
 | `PaymentReference` | string | No | External payment reference |
 | `Narrative` | string | No | Human-readable description |
 | `PrincipalID` | model.ID | Yes | Operator |
@@ -67,8 +66,7 @@ Posts an inter-bucket transfer within the same account and same currency. Enforc
 | `AccountID` | model.ID | Yes | Owning account |
 | `FromBucketID` | model.ID | Yes | Source bucket |
 | `ToBucketID` | model.ID | Yes | Destination bucket |
-| `AmountMinor` | int64 | Yes | Positive amount |
-| `Currency` | string | Yes | Must match both buckets |
+| `Amount` | finance.Money | Yes | Transfer amount with embedded currency; currency must match both buckets |
 | `OriginType` | model.OriginType | Yes | e.g. `OWNER_TRANSFER`, `SWEEP_EXECUTION` |
 | `PrincipalID` | model.ID | Yes | Operator |
 | `CorrelationID` | model.ID | Yes | Trace ID |
@@ -110,10 +108,8 @@ Posts a cross-currency double-entry. Used exclusively by `FXService.ExecuteConve
 | `AccountID` | model.ID | Yes | Owning account |
 | `FromBucketID` | model.ID | Yes | Source (debit) bucket |
 | `ToBucketID` | model.ID | Yes | Target (credit) bucket |
-| `SourceAmountMinor` | int64 | Yes | Amount debited in source currency |
-| `TargetAmountMinor` | int64 | Yes | Amount credited in target currency |
-| `SourceCurrency` | string | Yes | Source currency |
-| `TargetCurrency` | string | Yes | Target currency |
+| `SourceAmount` | finance.Money | Yes | Amount debited from source bucket (currency embedded) |
+| `TargetAmount` | finance.Money | Yes | Amount credited to target bucket (currency embedded) |
 | `FXConvID` | model.ID | Yes | FX conversion request ID |
 | `PrincipalID` | model.ID | Yes | Operator |
 | `CorrelationID` | model.ID | Yes | Trace ID |
@@ -143,14 +139,16 @@ Reverses an existing ledger entry by posting an offsetting entry. Marks the orig
 
 ## Balance Model
 
-Each `bucket_balance` row contains:
+Each `model.BucketBalance` struct returned by `GetBalance` contains:
 
-| Field | Description |
-|---|---|
-| `current_balance` | Booked balance (all settled entries) |
-| `available_balance` | `current_balance - reserved_amount` |
-| `reserved_amount` | Amount held for pending operations |
-| `accrued_interest` | Interest accumulated since last payment |
+| Field | Go type | Description |
+|---|---|---|
+| `CurrentBalance` | `finance.Money` | Booked balance (all settled entries); use `.Amount()` for the integer minor-unit value and `.String()` for display |
+| `AvailableBalance` | `finance.Money` | `current_balance - reserved_amount` |
+| `ReservedAmount` | `finance.Money` | Amount held for pending operations |
+| `AccruedInterest` | `finance.Money` | Interest accumulated since last payment |
+
+All monetary fields carry the bucket's currency within the `finance.Money` value. The persistence layer stores these as separate `amount_minor INTEGER` + `currency TEXT` columns; `scanBucketBalance` reconstructs them via `finance.New(amountMinor, currency)`.
 | `accrued_fees` | Fees accumulated since last payment |
 
 `PostTransfer` checks `available_balance ≥ amount`, not just `current_balance`, ensuring reserved amounts are protected.

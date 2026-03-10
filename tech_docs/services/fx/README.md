@@ -42,8 +42,8 @@ Records a new FX rate for a currency pair with a validity window.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `BaseCurrency` | string | Yes | ISO-4217 base (e.g. `"GBP"`) |
-| `QuoteCurrency` | string | Yes | ISO-4217 quote (e.g. `"USD"`) |
+| `BaseCurrency` | finance.Currency | Yes | Base currency; obtain via `finance.Get("GBP")` |
+| `QuoteCurrency` | finance.Currency | Yes | Quote currency; obtain via `finance.Get("USD")` |
 | `MidRate` | float64 | Yes | Mid-market rate |
 | `BuyRate` | float64 | Yes | Rate applied when buying base |
 | `SellRate` | float64 | Yes | Rate applied when selling base |
@@ -61,7 +61,7 @@ Records a new FX rate for a currency pair with a validity window.
 
 ### `GetRate(ctx, base, quote string, at time.Time) (*model.FXRateRecord, error)`
 
-Returns the best available rate for a pair at the given time. Delegates to `store.BestFXRate` which selects the rate with the latest `valid_from ≤ at` and `valid_to > at`.
+Returns the best available rate for a pair at the given time. `base` and `quote` are ISO-4217 code strings (e.g. `"GBP"`, `"USD"`). Delegates to `store.BestFXRate` which selects the rate with the latest `valid_from ≤ at` and `valid_to > at`.
 
 ---
 
@@ -78,10 +78,10 @@ Creates a pending FX conversion request. Does **not** post ledger entries or loo
 | `InstructionType` | `model.FXInstructionType` | Yes | `INTER_BUCKET`, `SWEEP`, `PAYMENT` |
 | `SourceBucketID` | model.ID | Yes | Debit bucket |
 | `TargetBucketID` | model.ID | Yes | Credit bucket |
-| `SourceCurrency` | string | Yes | Debit currency |
-| `TargetCurrency` | string | Yes | Credit currency |
+| `SourceCurrency` | finance.Currency | Yes | Debit bucket currency; obtain via `finance.Get("GBP")` |
+| `TargetCurrency` | finance.Currency | Yes | Credit bucket currency; obtain via `finance.Get("USD")` |
 | `FixedSide` | `model.FixedSide` | Yes | `SOURCE` or `TARGET` |
-| `FixedAmountMinor` | int64 | Yes | Amount for the fixed side |
+| `FixedAmount` | finance.Money | Yes | Amount on the fixed side with embedded currency |
 | `FXProcess` | `model.FXProcess` | Yes | `INTERNAL` or `EXTERNAL` |
 
 **Writes**: `fx_conversion_request` (status: `PENDING_RATE_REQUEST`)

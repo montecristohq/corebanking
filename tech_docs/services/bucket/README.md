@@ -43,7 +43,7 @@ Creates a new non-default bucket on an active account.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `AccountID` | model.ID | Yes | Owning account |
-| `Currency` | string | Yes | ISO-4217; immutable after creation |
+| `Currency` | finance.Currency | Yes | Immutable after creation; obtain via `finance.Get("GBP")` |
 | `BucketName` | string | Yes | Display name |
 | `TypeTraits` | []BucketTypeTrait | Yes | Type characteristics |
 | `RuleSet` | *model.BucketRuleSet | No | If nil, a minimal rule set is created |

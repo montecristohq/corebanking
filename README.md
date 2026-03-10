@@ -39,14 +39,15 @@ Services are exposed as `interface` types with default in-process implementation
 ```go
 import (
     "gitlab.com/possumco/dbstore"
+    "gitlab.com/possumco/finance"
     "gitlab.com/possumco/corebanking"
+    "gitlab.com/possumco/corebanking/service"
     "gitlab.com/possumco/corebanking/store/sqlstore"
 )
 
 // 1. Open the database store (caller chooses the backend).
-st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas))
+st, err := dbstore.OpenSqlite(":memory:", dbstore.WithPragmas(sqlstore.SQLitePragmas), dbstore.WithSchema(sqlstore.Schema))
 if err != nil { log.Fatal(err) }
-if _, err := st.DB().Exec(sqlstore.Schema); err != nil { log.Fatal(err) }
 
 // 2. Open the bank, passing the store directly.
 b, err := corebanking.Open(st, corebanking.WithMaxBuckets(10))
@@ -54,7 +55,15 @@ if err != nil { log.Fatal(err) }
 defer b.Close()
 
 // 3. Use domain services.
-result, err := b.Identity().Create(ctx, service.CreateIdentityRequest{...})
+gbp, _ := finance.Get("GBP")
+result, err := b.Account().Open(ctx, service.OpenAccountRequest{
+    OwnerIdentityIDs: []model.ID{identityID},
+    OwnershipType:    model.OwnershipSole,
+    AccountName:      "Current Account",
+    Currency:         gbp,
+    PrincipalID:      principalID,
+    CorrelationID:    correlationID,
+})
 ```
 
 For PostgreSQL, create the store with `dbstore.OpenPostgres(db)` (schema must be pre-applied externally) and pass it to `corebanking.Open` identically.

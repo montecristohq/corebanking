@@ -14,6 +14,16 @@ An **Account** is the top-level financial container. It is always opened in `PEN
 
 Every mutable attribute is stored in a bi-temporal `account_version` record. The account's usability state (whether it can be used for transactions) is maintained separately in `account_usability_state` and is recomputed by the KYC service.
 
+Accounts support three ownership models:
+
+| Type | Owners | Mutability | Close rule |
+|---|---|---|---|
+| `SOLE` | Exactly 1 | Immutable | Only owner can close |
+| `JOINT` | Exactly 2 | Immutable | Either owner can close |
+| `MULTIPLE` | ≥ 1 | Mutable via `ChangeOwners` | Any owner can close |
+
+For `JOINT` and `MULTIPLE` accounts the usability level is the **worst-case** across all current owners' KYC states (`RecomputeUsability` re-evaluates on every `ActivateAccount`, owner change, and KYC completion).
+
 ---
 
 ## Configuration
@@ -36,22 +46,22 @@ Opens a new account with a Default Bucket and initial `PENDING` status. The enti
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `OwnerIdentityID` | model.ID | Yes | FK → `identity.identity_id` |
+| `OwnerIdentityIDs` | []model.ID | Yes | Owner identity IDs — 1 for SOLE, exactly 2 for JOINT, ≥1 for MULTIPLE |
+| `OwnershipType` | model.OwnershipType | Yes | `SOLE`, `JOINT`, or `MULTIPLE` |
 | `AccountName` | string | Yes | Display name |
 | `ProductCode` | string | No | Product classification (e.g. `RETAIL_CURRENT`) |
-| `AddressID` | model.ID | No | Jurisdiction address (FK → `address.address_id`) |
-| `EoDConfigID` | model.ID | No | End-of-day configuration |
-| `Currency` | string | Yes | ISO-4217; becomes the Default Bucket currency |
+| `Currency` | finance.Currency | Yes | Becomes the Default Bucket currency; obtain via `finance.Get("GBP")` |
 | `PrincipalID` | model.ID | Yes | Operator |
 | `CorrelationID` | model.ID | Yes | Trace ID |
 
 **Atomically writes** (single transaction):
 1. `account` (with `default_bucket_id` pre-known; no FK constraint on this column by design)
-2. `bucket_definition` → `bucket_version` → `bucket_balance`
-3. `account_version`
+2. `account_owner` row per `OwnerIdentityIDs` entry
+3. `bucket_definition` → `bucket_version` → `bucket_balance`
+4. `account_version`
 
-Then, in separate transactions:
-4. `account_usability_state` (initial state: `BLOCKED`, reason: `KYC_IDENTITY_JURISDICTION_FAILED`)
+Then, in a separate transaction:
+5. `account_usability_state` (initial state: `BLOCKED`, reason: `KYC_IDENTITY_JURISDICTION_FAILED`)
 
 **Result fields**
 
@@ -68,7 +78,10 @@ Then, in separate transactions:
 
 ### `ActivateAccount(ctx, accountID, principalID, correlationID) error`
 
-Transitions a `PENDING` account to `ACTIVE`. Validates that the account is currently `PENDING`. Closes the existing version and inserts a new `ACTIVE` version. Updates `account_usability_state` to `FULL`.
+Transitions a `PENDING` account to `ACTIVE`. Validates that the account is currently `PENDING`. Closes the existing version and inserts a new `ACTIVE` version.
+
+- **SOLE accounts**: usability is forced to `FULL` directly (preserving existing behaviour).
+- **JOINT / MULTIPLE accounts**: calls `KYCService.RecomputeUsability` to derive usability from the worst-case KYC state across all current owners. Usability will be `FULL` only once every owner has passed KYC in their active jurisdictions.
 
 **Writes**: closes `account_version`, inserts new `account_version`, upserts `account_usability_state`
 
@@ -89,6 +102,73 @@ Returns the current bi-temporal account version (`vt_to IS NULL AND st_to IS NUL
 ### `CurrentUsability(ctx, accountID) (*model.AccountUsabilityState, error)`
 
 Returns the current usability state for an account.
+
+---
+
+### `CloseAccount(ctx, CloseAccountRequest) error`
+
+Closes an active account. Atomically closes all current owner records and inserts a `CLOSED` account version.
+
+**Request fields**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `AccountID` | model.ID | Yes | Account to close |
+| `InitiatedByOwnerID` | model.ID | Yes | Must be a current owner |
+| `ResidualFundsAccountID` | model.ID | Yes | External account to receive residual funds (recorded for audit; actual transfer is caller's responsibility) |
+| `PrincipalID` | model.ID | Yes | Executing actor |
+| `CorrelationID` | model.ID | Yes | Trace ID |
+| `CloseReason` | string | No | Audit reason |
+
+**Writes**: closes all `account_owner` records, closes `account_version`, inserts `CLOSED` version with `residual_funds_account_id`
+
+**Events emitted**: `AccountClosed`
+
+---
+
+### `ChangeOwners(ctx, ChangeOwnersRequest) error`
+
+Atomically adds and removes owners on a `MULTIPLE` account. Removes first, then adds, in a single transaction. Calls `RecomputeUsability` after committing.
+
+**Request fields**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `AccountID` | model.ID | Yes | Must be a `MULTIPLE` account |
+| `AddIdentityIDs` | []model.ID | No | Identities to add; must not already be current owners |
+| `RemoveIdentityIDs` | []model.ID | No | Identities to remove; must be current owners |
+| `InitiatedByOwnerID` | model.ID | Yes | Requesting owner; must be current; must not appear in either list |
+| `PrincipalID` | model.ID | Yes | Executing actor |
+| `CorrelationID` | model.ID | Yes | Trace ID |
+| `ChangeReason` | string | No | Audit reason |
+
+**Constraints**: at least one of `AddIdentityIDs` / `RemoveIdentityIDs` must be non-empty; result must leave ≥ 1 owner.
+
+**Events emitted**: `AccountOwnerRemoved` per removed identity, `AccountOwnerAdded` per added identity
+
+---
+
+### `CurrentOwners(ctx, accountID) ([]*model.AccountOwner, error)`
+
+Returns all current (active) owners of an account (`st_to IS NULL`), ordered by `st_from` ascending.
+
+---
+
+### `CreateStandingOrder(ctx, CreateStandingOrderRequest) (*model.StandingOrder, error)`
+
+Creates a recurring payment instruction on an account.
+
+**Request fields**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `AccountID` | model.ID | Yes | Owning account |
+| `AmountMinor` | int64 | Yes | Payment amount in currency minor units |
+| `Currency` | finance.Currency | Yes | Payment currency; obtain via `finance.Get("GBP")` |
+| `Frequency` | model.PaymentFrequency | Yes | e.g. `MONTHLY`, `WEEKLY` |
+| `FirstPayment` | time.Time | Yes | Date of first payment |
+| `PrincipalID` | model.ID | Yes | Operator |
+| `RecordReason` | string | No | Audit note |
 
 ---
 
@@ -114,7 +194,7 @@ Only `PENDING → ACTIVE` is implemented in `AccountService`. Further transition
 | `READ_ONLY` | No transactions |
 | `BLOCKED` | No operations |
 
-Initial state at account opening is `BLOCKED`. Transitions to `FULL` on `ActivateAccount`. KYC outcomes can further restrict usability (managed by `KYCService`).
+Initial state at account opening is `BLOCKED`. For SOLE accounts, transitions to `FULL` on `ActivateAccount`. For JOINT/MULTIPLE accounts, `ActivateAccount` calls `RecomputeUsability` — the result depends on owners' KYC states. KYC outcomes can further restrict usability at any time (managed by `KYCService`).
 
 ---
 
@@ -125,10 +205,11 @@ The `Open` method calls `store.InsertAccountWithDefaultBucket` which inserts in 
 ```
 identity (must pre-exist)
   └─ account (default_bucket_id known but no FK constraint)
-       └─ bucket_definition (FK → account)
-            ├─ bucket_version (FK → bucket_definition)
-            ├─ bucket_balance (FK → account, bucket_definition)
-            └─ account_version (FK → account)
+       ├─ account_owner (one row per OwnerIdentityIDs entry)
+       ├─ bucket_definition (FK → account)
+       │    ├─ bucket_version (FK → bucket_definition)
+       │    └─ bucket_balance (FK → account, bucket_definition)
+       └─ account_version (FK → account)
 ```
 
 `bucket_rule_set` is inserted before the transaction in a separate call.
@@ -139,6 +220,16 @@ identity (must pre-exist)
 
 | Error | Condition |
 |---|---|
-| `owner_identity_id, account_name, and currency are required` | Validation failure |
+| `account_name and currency are required` | `AccountName` empty or `Currency` invalid |
+| `SOLE accounts require exactly 1 owner` | Wrong owner count for `SOLE` |
+| `JOINT accounts require exactly 2 owners` | Wrong owner count for `JOINT` |
+| `MULTIPLE accounts require at least 1 owner` | No owners supplied for `MULTIPLE` |
+| `duplicate owner identity IDs` | Same ID appears more than once in `OwnerIdentityIDs` |
 | `account is not PENDING (status: X)` | `ActivateAccount` on non-PENDING account |
+| `not a MULTIPLE account` | `ChangeOwners` on SOLE or JOINT account |
+| `initiating owner is not a current owner` | `InitiatedByOwnerID` not in active owner set |
+| `initiating owner must not appear in add or remove list` | Initiator in add/remove list |
+| `would remove all owners` | Result of removes+adds leaves zero owners |
+| `identity X is already a current owner` | Add of existing owner |
+| `identity X is not a current owner` | Remove of non-owner |
 | `operation timed out` | `TxTimeout` exceeded |
