@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS end_of_day_config (
 
 CREATE TABLE IF NOT EXISTS account (
     account_id        TEXT PRIMARY KEY,
-    owner_identity_id TEXT NOT NULL REFERENCES identity(identity_id),
+    ownership_type    TEXT NOT NULL DEFAULT 'SOLE',  -- SOLE | JOINT | MULTIPLE
     -- default_bucket_id has no FK constraint by design: account and its default
     -- bucket are inserted atomically; the bucket FK references account, so the
     -- account must be inserted first. The default_bucket_id is populated at the
@@ -170,21 +170,37 @@ CREATE TABLE IF NOT EXISTS account (
 );
 
 CREATE TABLE IF NOT EXISTS account_version (
-    version_id     TEXT PRIMARY KEY,
-    account_id     TEXT NOT NULL REFERENCES account(account_id),
-    vt_from        TEXT NOT NULL,
-    vt_to          TEXT,
-    st_from        TEXT NOT NULL,
-    st_to          TEXT,
-    recorded_by    TEXT NOT NULL,
-    record_reason  TEXT NOT NULL,
-    account_name   TEXT NOT NULL,
-    account_status TEXT NOT NULL,  -- PENDING | ACTIVE | DORMANT | SUSPENDED | CLOSED
-    address_id     TEXT REFERENCES address(address_id),
-    product_code   TEXT NOT NULL,
-    eod_config_id  TEXT,
-    closed_at      TEXT,
-    chain_token    TEXT NOT NULL
+    version_id                TEXT PRIMARY KEY,
+    account_id                TEXT NOT NULL REFERENCES account(account_id),
+    vt_from                   TEXT NOT NULL,
+    vt_to                     TEXT,
+    st_from                   TEXT NOT NULL,
+    st_to                     TEXT,
+    recorded_by               TEXT NOT NULL,
+    record_reason             TEXT NOT NULL,
+    account_name              TEXT NOT NULL,
+    account_status            TEXT NOT NULL,  -- PENDING | ACTIVE | DORMANT | SUSPENDED | CLOSED
+    address_id                TEXT REFERENCES address(address_id),
+    product_code              TEXT NOT NULL,
+    eod_config_id             TEXT,
+    sweep_optimise            INTEGER NOT NULL DEFAULT 0,
+    closed_at                 TEXT,
+    residual_funds_account_id TEXT,
+    chain_token               TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_owner (
+    owner_record_id           TEXT PRIMARY KEY,
+    account_id                TEXT NOT NULL REFERENCES account(account_id),
+    identity_id               TEXT NOT NULL REFERENCES identity(identity_id),
+    st_from                   TEXT NOT NULL,
+    st_to                     TEXT,
+    add_initiated_by_owner    TEXT NOT NULL,   -- identity_id of owner who requested the add
+    added_by                  TEXT NOT NULL,   -- principal who executed (may be support staff)
+    add_reason                TEXT NOT NULL DEFAULT '',
+    remove_initiated_by_owner TEXT,            -- identity_id of owner who requested removal (NULL if still active)
+    removed_by                TEXT,            -- principal who executed removal
+    remove_reason             TEXT
 );
 
 CREATE TABLE IF NOT EXISTS external_identifier (
@@ -630,7 +646,9 @@ CREATE INDEX IF NOT EXISTS idx_identity_addr_cur       ON identity_address(ident
 CREATE INDEX IF NOT EXISTS idx_tax_id_identity         ON tax_identifier(identity_id);
 CREATE INDEX IF NOT EXISTS idx_account_version_id      ON account_version(account_id);
 CREATE INDEX IF NOT EXISTS idx_account_version_cur     ON account_version(account_id, st_to) WHERE st_to IS NULL;
-CREATE INDEX IF NOT EXISTS idx_account_owner           ON account(owner_identity_id);
+CREATE INDEX IF NOT EXISTS idx_account_owner_account   ON account_owner(account_id, st_to) WHERE st_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_account_owner_identity  ON account_owner(identity_id, st_to) WHERE st_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_account_owner_history   ON account_owner(account_id);
 CREATE INDEX IF NOT EXISTS idx_bucket_def_account      ON bucket_definition(account_id);
 CREATE INDEX IF NOT EXISTS idx_bucket_version_id       ON bucket_version(bucket_id);
 CREATE INDEX IF NOT EXISTS idx_bucket_version_cur      ON bucket_version(bucket_id, st_to) WHERE st_to IS NULL;
