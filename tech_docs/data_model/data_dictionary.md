@@ -28,8 +28,9 @@ One row per database table. Temporal model describes how the table tracks change
 | `kyc_jurisdiction_rule_set` | KYC Config | KYC check requirements applicable in a given jurisdiction, optionally filtered by identity type; immutable once published | Immutable (effective date range) |
 | `kyc_trigger_rule_set` | KYC Config | Rules that cause KYC reviews to be triggered from business events; immutable once published | Immutable (effective date range) |
 | `end_of_day_config` | Account Config | End-of-day cut-off time and business day calendar configuration, bi-temporally versioned | Bi-temporal |
-| `account` | Account | Immutable anchor record for a Multi-Bucket Account; links to its owner identity | Immutable |
-| `account_version` | Account | Mutable account attributes (name, status, product code, postal address), bi-temporally versioned and chain-signed | Bi-temporal |
+| `account` | Account | Immutable anchor record for a Multi-Bucket Account; stores the ownership type (SOLE, JOINT, MULTIPLE) | Immutable |
+| `account_owner` | Account | System-time versioned record of each identity that owns an account; supports SOLE, JOINT, and MULTIPLE ownership models with full add/remove audit trail | System-time |
+| `account_version` | Account | Mutable account attributes (name, status, product code, postal address, sweep optimise flag, residual funds destination), bi-temporally versioned and chain-signed | Bi-temporal |
 | `external_identifier` | Account | External payment scheme identifiers (IBAN, sort code, SWIFT BIC, etc.) associated with an account, bi-temporally versioned | Bi-temporal |
 | `standing_order` | Account | Recurring payment instruction from an account to an external payee, bi-temporally versioned | Bi-temporal |
 | `direct_debit_mandate` | Account | Direct debit mandate authorising a creditor to pull funds from an account, bi-temporally versioned | Bi-temporal |
@@ -123,7 +124,7 @@ Elements are grouped by domain for navigability.
 
 | Element | Type | Description | Used in |
 |---|---|---|---|
-| `identity_id` | TEXT (PK/FK) | UUID uniquely identifying a natural person or legal entity | `identity` (PK); `identity_version` (FK), `identity_risk_version` (FK), `tax_identifier` (FK), `identity_address` (FK), `kyc_trigger_event` (FK), `kyc_record` (FK); `account.owner_identity_id` (FK) |
+| `identity_id` | TEXT (PK/FK) | UUID uniquely identifying a natural person or legal entity | `identity` (PK); `identity_version` (FK), `identity_risk_version` (FK), `tax_identifier` (FK), `identity_address` (FK), `kyc_trigger_event` (FK), `kyc_record` (FK), `account_owner` (FK) |
 | `identity_type` | TEXT | Category of the identity: NATURAL_PERSON or LEGAL_ENTITY | `identity`, `kyc_jurisdiction_rule_set` (optional filter) |
 | `legal_name` | TEXT | Full legal name of the identity | `identity_version` |
 | `display_name` | TEXT (nullable) | Preferred display or trading name | `identity_version` |
@@ -183,13 +184,22 @@ Elements are grouped by domain for navigability.
 
 | Element | Type | Description | Used in |
 |---|---|---|---|
-| `account_id` | TEXT (PK/FK) | UUID uniquely identifying a Multi-Bucket Account | `account` (PK); `account_version`, `external_identifier`, `standing_order`, `direct_debit_mandate`, `account_usability_state`, `bucket_definition`, `bucket_balance`, `daily_balance_snapshot`, `transaction_record`, `ledger_entry`, `fx_conversion_request`, `sweep_rule_definition`, `sweep_execution` (all FK); `kyc_trigger_event` (opt FK) |
-| `owner_identity_id` | TEXT (FK) | FK to the identity that owns this account | `account` |
+| `account_id` | TEXT (PK/FK) | UUID uniquely identifying a Multi-Bucket Account | `account` (PK); `account_owner`, `account_version`, `external_identifier`, `standing_order`, `direct_debit_mandate`, `account_usability_state`, `bucket_definition`, `bucket_balance`, `daily_balance_snapshot`, `transaction_record`, `ledger_entry`, `fx_conversion_request`, `sweep_rule_definition`, `sweep_execution` (all FK); `kyc_trigger_event` (opt FK) |
+| `ownership_type` | TEXT | Ownership model for the account: SOLE (1 owner, immutable), JOINT (2 owners, immutable), or MULTIPLE (N ≥ 1, mutable) | `account` |
 | `default_bucket_id` | TEXT | ID of the account's primary (default) bucket; no FK constraint by design | `account` |
+| `owner_record_id` | TEXT (PK) | UUID uniquely identifying an account ownership record | `account_owner` |
+| `add_initiated_by_owner` | TEXT | Identity ID of the existing owner who requested this owner be added; empty for initial owners added at account opening | `account_owner` |
+| `added_by` | TEXT | Principal ID of the actor who executed the add (may be support staff) | `account_owner` |
+| `add_reason` | TEXT | Human-readable reason for adding this owner | `account_owner` |
+| `remove_initiated_by_owner` | TEXT (nullable) | Identity ID of the owner who requested removal; NULL while the owner is still active | `account_owner` |
+| `removed_by` | TEXT (nullable) | Principal ID of the actor who executed the removal | `account_owner` |
+| `remove_reason` | TEXT (nullable) | Human-readable reason for removing this owner | `account_owner` |
 | `account_name` | TEXT | Human-readable display name for the account | `account_version` |
 | `account_status` | TEXT | Account lifecycle status: PENDING, ACTIVE, DORMANT, SUSPENDED, or CLOSED | `account_version` |
 | `product_code` | TEXT | Product type code governing account behaviour and eligibility rules | `account_version` |
+| `sweep_optimise` | INTEGER (bool) | Whether EoD sweep optimisation is enabled for this account version | `account_version` |
 | `closed_at` | TEXT (nullable) | Date/time when the account was formally closed | `account_version` |
+| `residual_funds_account_id` | TEXT (nullable) | External account to which any remaining funds should be directed on closure; set only on the CLOSED version | `account_version` |
 | `scheme` | TEXT | Payment scheme name (e.g. IBAN, UK_SORT_CODE, SWIFT_BIC) | `external_identifier` |
 | `identifiers_json` | TEXT (JSON) | JSON map of scheme-specific identifier fields | `external_identifier` |
 | `identifier_id` | TEXT (PK) | UUID uniquely identifying an external identifier record | `external_identifier` |

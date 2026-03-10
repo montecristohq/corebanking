@@ -137,7 +137,7 @@ erDiagram
 
 ### 1.3 Account and Bucket Hierarchy
 
-`account.default_bucket_id` is a logical reference with **no FK constraint** (to avoid circular insert dependency with `bucket_definition`). `bucket_version.interest_structure_id`, `fee_schedule_id`, and `overdraft_config_id` are also logical references without enforced FK constraints.
+`account.default_bucket_id` is a logical reference with **no FK constraint** (to avoid circular insert dependency with `bucket_definition`). `bucket_version.interest_structure_id`, `fee_schedule_id`, and `overdraft_config_id` are also logical references without enforced FK constraints. Account ownership is recorded in `account_owner` (not a direct FK on `account`).
 
 ```mermaid
 erDiagram
@@ -146,9 +146,20 @@ erDiagram
     }
     account {
         TEXT account_id PK
-        TEXT owner_identity_id FK
+        TEXT ownership_type
         TEXT default_bucket_id
         TEXT opened_at
+    }
+    account_owner {
+        TEXT owner_record_id PK
+        TEXT account_id FK
+        TEXT identity_id FK
+        TEXT st_from
+        TEXT st_to
+        TEXT add_initiated_by_owner
+        TEXT added_by
+        TEXT remove_initiated_by_owner
+        TEXT removed_by
     }
     account_version {
         TEXT version_id PK
@@ -158,6 +169,8 @@ erDiagram
         TEXT account_name
         TEXT account_status
         TEXT product_code
+        INTEGER sweep_optimise
+        TEXT residual_funds_account_id
         TEXT chain_token
     }
     account_usability_state {
@@ -248,7 +261,8 @@ erDiagram
         INTEGER is_corrected
     }
 
-    identity ||--o{ account : "owns"
+    identity ||--o{ account_owner : "owns (via)"
+    account ||--o{ account_owner : "has owners"
     account ||--o{ account_version : "versioned by"
     account ||--o{ account_usability_state : "state tracked by"
     account ||--o{ external_identifier : "identified by"
@@ -395,9 +409,9 @@ These are product/compliance configuration tables maintained by compliance opera
 
 ### Account Reference cluster
 
-Tables: `end_of_day_config`, `account`, `account_version`, `external_identifier`, `standing_order`, `direct_debit_mandate`
+Tables: `end_of_day_config`, `account`, `account_owner`, `account_version`, `external_identifier`, `standing_order`, `direct_debit_mandate`
 
-The core account entity and all first-class attributes attached to it. `account` depends on Reference Data (via `owner_identity_id`). The Bucket cluster is a child of this cluster. The Ledger cluster is a child of both this cluster and the Bucket cluster.
+The core account entity and all first-class attributes attached to it. `account_owner` records the identity-to-account ownership relationship (replacing the former direct `owner_identity_id` FK). The Bucket cluster is a child of this cluster. The Ledger cluster is a child of both this cluster and the Bucket cluster.
 
 ### Bucket Reference cluster
 
@@ -449,7 +463,8 @@ All relationships use TEXT UUID columns. Constraints are enforced by SQLite (`PR
 | `identity_id` | `identity_address` | `identity(identity_id)` | Many-to-one | One identity may have several address links |
 | `address_id` | `identity_address` | `address(address_id)` | Many-to-one | One address record may be shared across links |
 | `address_id` | `account_version` | `address(address_id)` | Many-to-one | Optional postal address on an account version |
-| `owner_identity_id` | `account` | `identity(identity_id)` | Many-to-one | One identity may own multiple accounts |
+| `account_id` | `account_owner` | `account(account_id)` | Many-to-one | An account has one or more owner records over time |
+| `identity_id` | `account_owner` | `identity(identity_id)` | Many-to-one | One identity may be an owner on multiple accounts |
 | `default_bucket_id` | `account` | _(no FK constraint)_ | One-to-one (logical) | No FK by design — avoids circular insert dependency between `account` and `bucket_definition`. Set once after bucket creation via `SetDefaultBucket`. |
 | `account_id` | `account_version` | `account(account_id)` | Many-to-one | Many bi-temporal versions per account |
 | `account_id` | `external_identifier` | `account(account_id)` | Many-to-one | Multiple external ID schemes per account |
@@ -553,7 +568,7 @@ Tables using bi-temporal versioning:
 
 Tables using system-time-only versioning (st_from/st_to, no vt columns):
 
-- `account_usability_state`, `bucket_balance`
+- `account_owner`, `account_usability_state`, `bucket_balance`
 - `kyc_trigger_event`, `kyc_record`, `kyc_check`, `kyc_document`
 - `transaction_record`, `ledger_entry`
 - `fx_conversion_request`
@@ -590,10 +605,11 @@ INSERT INTO identity_version (version_id, identity_id, ...)
 INSERT INTO bucket_rule_set (rule_set_id, ...)
 ```
 
-**Step 4: account** (depends on identity; `default_bucket_id` set to empty string or pre-assigned UUID — no FK enforced)
+**Step 4: account + account_owner** (account depends on nothing except pre-generated IDs; account_owner depends on account and identity)
 
 ```
-INSERT INTO account (account_id, owner_identity_id, default_bucket_id='', ...)
+INSERT INTO account (account_id, ownership_type, default_bucket_id='', ...)
+INSERT INTO account_owner (owner_record_id, account_id, identity_id, ...)  -- one row per owner
 ```
 
 **Step 5: bucket_definition** (depends on account)

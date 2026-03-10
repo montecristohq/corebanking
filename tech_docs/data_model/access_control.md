@@ -119,13 +119,25 @@ Source files reviewed:
 ### `account`
 
 **Writers**:
-- `Store.InsertAccount(ctx, *model.Account, *model.AccountVersion)` — called by the account opening service; inserts the account anchor and its first version atomically
-- `Store.InsertAccountWithDefaultBucket(ctx, *model.Account, *model.AccountVersion, *model.BucketDefinition, *model.BucketVersion, *model.BucketBalance)` — called by the account opening service for full account creation in a single transaction
+- `Store.InsertAccountWithDefaultBucket(ctx, *model.Account, []*model.AccountOwner, *model.AccountVersion, *model.BucketDefinition, *model.BucketVersion, *model.BucketBalance)` — called by the account opening service for full account creation in a single transaction; inserts account, all initial owner records, first version, bucket, bucket version, and initial balance atomically
 - `Store.SetDefaultBucket(ctx, accountID, bucketID)` — called by the account opening service after bucket creation to update `default_bucket_id`
 
 **Readers**:
 - `Store.GetAccount(ctx, id)` — called by any service needing to retrieve account metadata (ledger service, account management service)
-- `Store.AccountsByOwner(ctx, ownerID)` — called by the account management service to list all accounts belonging to an identity
+- `Store.AccountsByOwner(ctx, ownerID)` — called by the account management service to list all accounts on which an identity is a current owner (queries `account_owner`, not `account` directly)
+
+---
+
+### `account_owner`
+
+**Writers**:
+- `Store.InsertAccountWithDefaultBucket(...)` — inserts all initial owner records as part of account creation
+- `Store.InsertAccountOwner(ctx, *model.AccountOwner)` — called by the account management service when adding a new owner to a MULTIPLE account
+- `Store.CloseAccountOwner(ctx, ownerRecordID, stTo, removeInitiatedByOwner, removedBy, removeReason)` — called by the account management service when removing an owner (sets `st_to` and writes removal metadata in place)
+
+**Readers**:
+- `Store.CurrentAccountOwners(ctx, accountID)` — called by the account management service and KYC usability engine to retrieve all currently active owners; also called by `ChangeOwners` and `CloseAccount` within transactions
+- `Store.CurrentAccountOwnersTx(ctx, tx, accountID)` — transactional variant used within `ChangeOwners` and `CloseAccount`
 
 ---
 
@@ -297,6 +309,7 @@ Source files reviewed:
 
 **Readers**:
 - `Store.LatestKYCRecord(ctx, identityID, jurisdictionCode)` — called by the KYC service and usability engine to retrieve the most recent review for an identity in a jurisdiction
+- `Store.LatestKYCRecordsByIdentity(ctx, identityID)` — called by the usability engine to retrieve the latest KYC record per jurisdiction for an identity when no address links are present; used as a fallback in `recomputeUsability`
 - `Store.KYCRecordExistsForJurisdiction(ctx, identityID, jurisdictionCode)` — called by the identity management service to check whether a KYC record exists before creating a new account or address link
 
 ---

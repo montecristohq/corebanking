@@ -243,14 +243,14 @@ CREATE TABLE IF NOT EXISTS end_of_day_config (
 
 ### `account`
 
-**Purpose**: Immutable anchor record for a Multi-Bucket Account, linking it to its owner identity.
+**Purpose**: Immutable anchor record for a Multi-Bucket Account. Stores the ownership type (SOLE, JOINT, MULTIPLE); the actual owner identities are recorded in `account_owner`.
 
-**Design notes**: Immutable once written (except `default_bucket_id`, which is set once after bucket creation). No FK constraint on `default_bucket_id` by design to avoid a circular dependency with `bucket_definition`.
+**Design notes**: Immutable once written (except `default_bucket_id`, which is set once after bucket creation). No FK constraint on `default_bucket_id` by design to avoid a circular dependency with `bucket_definition`. Owner identity links are managed through `account_owner`, not stored directly on this table.
 
 ```sql
 CREATE TABLE IF NOT EXISTS account (
     account_id        TEXT PRIMARY KEY,
-    owner_identity_id TEXT NOT NULL REFERENCES identity(identity_id),
+    ownership_type    TEXT NOT NULL DEFAULT 'SOLE',  -- SOLE | JOINT | MULTIPLE
     default_bucket_id TEXT NOT NULL DEFAULT '',
     opened_at         TEXT NOT NULL,
     created_at        TEXT NOT NULL,
@@ -262,27 +262,53 @@ CREATE TABLE IF NOT EXISTS account (
 
 ### `account_version`
 
-**Purpose**: Bi-temporal versioning of mutable account attributes (name, status, product code, address).
+**Purpose**: Bi-temporal versioning of mutable account attributes (name, status, product code, address). Also records the residual funds destination on closure.
 
-**Design notes**: Bi-temporal. The current version has `vt_to IS NULL AND st_to IS NULL`. Chain-hashed.
+**Design notes**: Bi-temporal. The current version has `vt_to IS NULL AND st_to IS NULL`. Chain-hashed. `sweep_optimise` is set during EoD sweep optimisation. `residual_funds_account_id` is set (non-null) only on the CLOSED version to record where any remaining funds should be directed.
 
 ```sql
 CREATE TABLE IF NOT EXISTS account_version (
-    version_id     TEXT PRIMARY KEY,
-    account_id     TEXT NOT NULL REFERENCES account(account_id),
-    vt_from        TEXT NOT NULL,
-    vt_to          TEXT,
-    st_from        TEXT NOT NULL,
-    st_to          TEXT,
-    recorded_by    TEXT NOT NULL,
-    record_reason  TEXT NOT NULL,
-    account_name   TEXT NOT NULL,
-    account_status TEXT NOT NULL,
-    address_id     TEXT REFERENCES address(address_id),
-    product_code   TEXT NOT NULL,
-    eod_config_id  TEXT,
-    closed_at      TEXT,
-    chain_token    TEXT NOT NULL
+    version_id                TEXT PRIMARY KEY,
+    account_id                TEXT NOT NULL REFERENCES account(account_id),
+    vt_from                   TEXT NOT NULL,
+    vt_to                     TEXT,
+    st_from                   TEXT NOT NULL,
+    st_to                     TEXT,
+    recorded_by               TEXT NOT NULL,
+    record_reason             TEXT NOT NULL,
+    account_name              TEXT NOT NULL,
+    account_status            TEXT NOT NULL,
+    address_id                TEXT REFERENCES address(address_id),
+    product_code              TEXT NOT NULL,
+    eod_config_id             TEXT,
+    sweep_optimise            INTEGER NOT NULL DEFAULT 0,
+    closed_at                 TEXT,
+    residual_funds_account_id TEXT,
+    chain_token               TEXT NOT NULL
+);
+```
+
+---
+
+### `account_owner`
+
+**Purpose**: System-time versioned record of each owner of an account. One row per owner per active ownership period. Supports SOLE (1 owner), JOINT (2 owners), and MULTIPLE (N ≥ 1, mutable) ownership models.
+
+**Design notes**: System-time only (st_from/st_to). The current (active) owner records have `st_to IS NULL`. When an owner is removed, `st_to` is set on their record and the removal metadata is written in place. Stores both the requesting owner (`remove_initiated_by_owner`) and the executing principal (`removed_by`) for full audit trail. `add_initiated_by_owner` is empty for the initial owners at account opening (system-initiated).
+
+```sql
+CREATE TABLE IF NOT EXISTS account_owner (
+    owner_record_id           TEXT PRIMARY KEY,
+    account_id                TEXT NOT NULL REFERENCES account(account_id),
+    identity_id               TEXT NOT NULL REFERENCES identity(identity_id),
+    st_from                   TEXT NOT NULL,
+    st_to                     TEXT,
+    add_initiated_by_owner    TEXT NOT NULL,
+    added_by                  TEXT NOT NULL,
+    add_reason                TEXT NOT NULL DEFAULT '',
+    remove_initiated_by_owner TEXT,
+    removed_by                TEXT,
+    remove_reason             TEXT
 );
 ```
 
@@ -963,7 +989,9 @@ CREATE TABLE IF NOT EXISTS sweep_execution (
 | `idx_tax_id_identity` | `tax_identifier` | `(identity_id)` | Fast lookup of all tax identifiers for an identity |
 | `idx_account_version_id` | `account_version` | `(account_id)` | Fast lookup of all versions for an account |
 | `idx_account_version_cur` | `account_version` | `(account_id, st_to) WHERE st_to IS NULL` | Partial index for current account version |
-| `idx_account_owner` | `account` | `(owner_identity_id)` | Lookup of all accounts owned by an identity |
+| `idx_account_owner_account` | `account_owner` | `(account_id, st_to) WHERE st_to IS NULL` | Current active owners for an account |
+| `idx_account_owner_identity` | `account_owner` | `(identity_id, st_to) WHERE st_to IS NULL` | Accounts currently owned by an identity |
+| `idx_account_owner_history` | `account_owner` | `(account_id)` | Full ownership history for an account |
 | `idx_bucket_def_account` | `bucket_definition` | `(account_id)` | Lookup of all buckets on an account |
 | `idx_bucket_version_id` | `bucket_version` | `(bucket_id)` | Fast lookup of all versions for a bucket |
 | `idx_bucket_version_cur` | `bucket_version` | `(bucket_id, st_to) WHERE st_to IS NULL` | Partial index for current bucket version |
