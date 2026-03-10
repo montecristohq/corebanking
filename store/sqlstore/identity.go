@@ -447,6 +447,52 @@ func (s *Store) LatestKYCRecord(ctx context.Context, identityID, jurisdictionCod
 	return scanKYCRecord(row)
 }
 
+// LatestKYCRecordsByIdentity returns the latest KYC record per jurisdiction for an identity.
+func (s *Store) LatestKYCRecordsByIdentity(ctx context.Context, identityID string) ([]*model.KYCRecord, error) {
+	rows, err := s.Query(ctx, `
+		SELECT kyc_record_id,identity_id,jurisdiction_code,rule_set_id,review_type,
+		  trigger_event_id,initiated_at,completed_at,outcome,outcome_reason,
+		  verification_level,review_method,reviewer_id,next_review_due,notes,st_from
+		FROM kyc_record r
+		WHERE identity_id=?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM kyc_record r2
+		    WHERE r2.identity_id=r.identity_id
+		      AND r2.jurisdiction_code=r.jurisdiction_code
+		      AND r2.initiated_at>r.initiated_at
+		  )
+		ORDER BY jurisdiction_code`, identityID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.KYCRecord
+	for rows.Next() {
+		var r model.KYCRecord
+		var triggerID, completedAt, outcomeReason, verificationLevel sql.NullString
+		var reviewerID, nextReviewDue, notes sql.NullString
+		var initiatedAt, stFrom string
+		if err := rows.Scan(
+			&r.KYCRecordID, &r.IdentityID, &r.JurisdictionCode, &r.RuleSetID, &r.ReviewType,
+			&triggerID, &initiatedAt, &completedAt, &r.Outcome, &outcomeReason,
+			&verificationLevel, &r.ReviewMethod, &reviewerID, &nextReviewDue, &notes, &stFrom,
+		); err != nil {
+			return nil, err
+		}
+		r.InitiatedAt, _ = dbstore.ParseTimestamp(initiatedAt)
+		r.StFrom, _ = dbstore.ParseTimestamp(stFrom)
+		r.TriggerEventID = triggerID.String
+		r.CompletedAt = dbstore.NullableTimestamp(completedAt)
+		r.OutcomeReason = outcomeReason.String
+		r.VerificationLevel = verificationLevel.String
+		r.ReviewerID = reviewerID.String
+		r.NextReviewDue = dbstore.NullableTimestamp(nextReviewDue)
+		r.Notes = notes.String
+		out = append(out, &r)
+	}
+	return out, rows.Err()
+}
+
 func scanKYCRecord(row *sql.Row) (*model.KYCRecord, error) {
 	var r model.KYCRecord
 	var triggerID, completedAt, outcomeReason, verificationLevel sql.NullString

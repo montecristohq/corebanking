@@ -66,8 +66,9 @@ type AccountService interface {
 	// The account, bucket, and initial usability state are created atomically.
 	Open(ctx context.Context, req OpenAccountRequest) (*OpenAccountResult, error)
 
-	// ActivateAccount transitions a PENDING account to ACTIVE and sets usability
-	// to FULL. Returns an error if the account is not currently PENDING.
+	// ActivateAccount transitions a PENDING account to ACTIVE.
+	// For SOLE accounts, usability is forced to FULL_ACCESS.
+	// For JOINT/MULTIPLE accounts, usability is derived from KYC state of all owners.
 	ActivateAccount(ctx context.Context, accountID, principalID, correlationID model.ID) error
 
 	// SetSweepOptimise enables or disables cost-optimised EoD sweep ordering
@@ -87,6 +88,18 @@ type AccountService interface {
 
 	// CurrentUsability returns the current derived usability state for an account.
 	CurrentUsability(ctx context.Context, accountID model.ID) (*model.AccountUsabilityState, error)
+
+	// CloseAccount permanently closes an account. ResidualFundsAccountID must
+	// be specified to record where remaining funds should be sent.
+	// InitiatedByOwnerID must be a current owner of the account.
+	CloseAccount(ctx context.Context, req CloseAccountRequest) error
+
+	// ChangeOwners atomically adds and/or removes owners on a MULTIPLE account.
+	// At least one of AddIdentityIDs or RemoveIdentityIDs must be non-empty.
+	ChangeOwners(ctx context.Context, req ChangeOwnersRequest) error
+
+	// CurrentOwners returns the current active owners of an account.
+	CurrentOwners(ctx context.Context, accountID model.ID) ([]*model.AccountOwner, error)
 }
 
 // BucketService is the interface for managing bucket lifecycle.
@@ -165,6 +178,10 @@ type KYCService interface {
 	// CurrentStatus computes the aggregate KYC status across all active
 	// jurisdictions for an identity and returns the worst-case usability level.
 	CurrentStatus(ctx context.Context, identityID model.ID) (*model.IdentityKYCStatus, error)
+
+	// RecomputeUsability re-derives the account's usability level from the KYC
+	// status of all its current owners (worst-case across owners and jurisdictions).
+	RecomputeUsability(ctx context.Context, accountID, principalID model.ID) error
 }
 
 // FXService is the interface for managing FX rate publication and conversions.

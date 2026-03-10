@@ -6,12 +6,12 @@ import "time"
 // All mutable configuration is held in AccountVersion.
 // The account's primary currency is permanently derived from the Default Bucket.
 type Account struct {
-	AccountID       ID        `json:"account_id"`
-	OwnerIdentityID ID        `json:"owner_identity_id"` // immutable
-	DefaultBucketID ID        `json:"default_bucket_id"` // immutable; set after bucket creation
-	OpenedAt        time.Time `json:"opened_at"`         // immutable
-	CreatedAt       time.Time `json:"created_at"`
-	CreatedBy       ID        `json:"created_by"`
+	AccountID       ID            `json:"account_id"`
+	OwnershipType   OwnershipType `json:"ownership_type"`    // SOLE, JOINT, or MULTIPLE
+	DefaultBucketID ID            `json:"default_bucket_id"` // immutable; set after bucket creation
+	OpenedAt        time.Time     `json:"opened_at"`         // immutable
+	CreatedAt       time.Time     `json:"created_at"`
+	CreatedBy       ID            `json:"created_by"`
 }
 
 // AccountVersion is a bi-temporal record of mutable account configuration.
@@ -27,7 +27,24 @@ type AccountVersion struct {
 	EoDConfigID   ID            `json:"eod_config_id"`  // FK → EndOfDayConfig
 	SweepOptimise bool          `json:"sweep_optimise"` // if true: cost-optimised EoD sweep order
 	ClosedAt      *time.Time    `json:"closed_at,omitempty"`
+	ResidualFundsAccountID ID   `json:"residual_funds_account_id,omitempty"` // external account for residual funds on close
 	ChainToken    string        `json:"chain_token"` // tamper-evident chain
+}
+
+// AccountOwner is a system-time-versioned record linking an identity to an account.
+// Active owners have st_to = nil.
+type AccountOwner struct {
+	OwnerRecordID             ID         `json:"owner_record_id"`
+	AccountID                 ID         `json:"account_id"`
+	IdentityID                ID         `json:"identity_id"`
+	StFrom                    time.Time  `json:"st_from"`
+	StTo                      *time.Time `json:"st_to,omitempty"`
+	AddInitiatedByOwnerID     ID         `json:"add_initiated_by_owner_id"` // owner who requested the add (empty for system/open)
+	AddedBy                   ID         `json:"added_by"`                  // executing principal
+	AddReason                 string     `json:"add_reason"`
+	RemoveInitiatedByOwnerID  ID         `json:"remove_initiated_by_owner_id,omitempty"` // owner who requested removal
+	RemovedBy                 ID         `json:"removed_by,omitempty"`
+	RemoveReason              string     `json:"remove_reason,omitempty"`
 }
 
 // AccountUsabilityState is the derived operational capability level of an account.

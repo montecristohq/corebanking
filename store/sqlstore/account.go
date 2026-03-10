@@ -26,9 +26,9 @@ func (s *Store) InsertAccount(ctx context.Context, a *model.Account, v *model.Ac
 
 func insertAccount(ctx context.Context, tx *sql.Tx, a *model.Account, rebind func(string) string) error {
 	_, err := tx.ExecContext(ctx, rebind(`
-		INSERT INTO account (account_id,owner_identity_id,default_bucket_id,opened_at,created_at,created_by)
+		INSERT INTO account (account_id,ownership_type,default_bucket_id,opened_at,created_at,created_by)
 		VALUES (?,?,?,?,?,?)`),
-		a.AccountID, a.OwnerIdentityID, a.DefaultBucketID,
+		a.AccountID, string(a.OwnershipType), a.DefaultBucketID,
 		dbstore.NewTimestamp(a.OpenedAt), dbstore.NewTimestamp(a.CreatedAt), a.CreatedBy)
 	return err
 }
@@ -38,14 +38,30 @@ func insertAccountVersion(ctx context.Context, tx *sql.Tx, v *model.AccountVersi
 		INSERT INTO account_version
 		  (version_id,account_id,vt_from,vt_to,st_from,st_to,
 		   recorded_by,record_reason,account_name,account_status,
-		   address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+		   address_id,product_code,eod_config_id,sweep_optimise,closed_at,residual_funds_account_id,chain_token)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		v.VersionID, v.AccountID,
 		dbstore.NewTimestamp(v.VtFrom), dbstore.TimestampPtr(v.VtTo), dbstore.NewTimestamp(v.StFrom), dbstore.TimestampPtr(v.StTo),
 		v.RecordedBy, v.RecordReason,
 		v.AccountName, string(v.AccountStatus),
 		dbstore.NullStr(v.AddressID), v.ProductCode,
-		dbstore.NullStr(v.EoDConfigID), boolInt(v.SweepOptimise), dbstore.TimestampPtr(v.ClosedAt), v.ChainToken,
+		dbstore.NullStr(v.EoDConfigID), boolInt(v.SweepOptimise), dbstore.TimestampPtr(v.ClosedAt),
+		dbstore.NullStr(v.ResidualFundsAccountID), v.ChainToken,
+	)
+	return err
+}
+
+func insertAccountOwner(ctx context.Context, tx *sql.Tx, ao *model.AccountOwner, rebind func(string) string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
+		INSERT INTO account_owner
+		  (owner_record_id,account_id,identity_id,st_from,st_to,
+		   add_initiated_by_owner,added_by,add_reason,
+		   remove_initiated_by_owner,removed_by,remove_reason)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`),
+		ao.OwnerRecordID, ao.AccountID, ao.IdentityID,
+		dbstore.NewTimestamp(ao.StFrom), dbstore.TimestampPtr(ao.StTo),
+		ao.AddInitiatedByOwnerID, ao.AddedBy, ao.AddReason,
+		dbstore.NullStr(ao.RemoveInitiatedByOwnerID), dbstore.NullStr(ao.RemovedBy), dbstore.NullStr(ao.RemoveReason),
 	)
 	return err
 }
@@ -61,14 +77,15 @@ func (s *Store) SetDefaultBucket(ctx context.Context, accountID, bucketID string
 	})
 }
 
-// InsertAccountWithDefaultBucket atomically inserts an account and its default
+// InsertAccountWithDefaultBucket atomically inserts an account, its owners, and its default
 // bucket in FK-safe order: account first (default_bucket_id has no FK
-// constraint), then bucket_definition, bucket_version, bucket_balance, and
+// constraint), then account_owners, then bucket_definition, bucket_version, bucket_balance, and
 // finally the first account_version.
 func (s *Store) InsertAccountWithDefaultBucket(
 	ctx context.Context,
 	a *model.Account,
 	av *model.AccountVersion,
+	owners []*model.AccountOwner,
 	def *model.BucketDefinition,
 	bv *model.BucketVersion,
 	bal *model.BucketBalance,
@@ -76,6 +93,11 @@ func (s *Store) InsertAccountWithDefaultBucket(
 	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := insertAccount(ctx, tx, a, s.Dialect().Rebind); err != nil {
 			return err
+		}
+		for _, ao := range owners {
+			if err := insertAccountOwner(ctx, tx, ao, s.Dialect().Rebind); err != nil {
+				return err
+			}
 		}
 		if err := insertBucketDef(ctx, tx, def, s.Dialect().Rebind); err != nil {
 			return err
@@ -93,17 +115,19 @@ func (s *Store) InsertAccountWithDefaultBucket(
 // GetAccount retrieves an account core record.
 func (s *Store) GetAccount(ctx context.Context, id string) (*model.Account, error) {
 	row := s.QueryRow(ctx,
-		`SELECT account_id,owner_identity_id,default_bucket_id,opened_at,created_at,created_by
+		`SELECT account_id,ownership_type,default_bucket_id,opened_at,created_at,created_by
 		 FROM account WHERE account_id=?`, id)
 	var a model.Account
+	var ownershipType string
 	var openedAt, createdAt string
-	if err := row.Scan(&a.AccountID, &a.OwnerIdentityID, &a.DefaultBucketID,
+	if err := row.Scan(&a.AccountID, &ownershipType, &a.DefaultBucketID,
 		&openedAt, &createdAt, &a.CreatedBy); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("account %w", errNotFound)
 		}
 		return nil, err
 	}
+	a.OwnershipType = model.OwnershipType(ownershipType)
 	a.OpenedAt, _ = dbstore.ParseTimestamp(openedAt)
 	a.CreatedAt, _ = dbstore.ParseTimestamp(createdAt)
 	return &a, nil
@@ -114,7 +138,7 @@ func (s *Store) CurrentAccountVersion(ctx context.Context, accountID string) (*m
 	row := s.QueryRow(ctx, `
 		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,account_name,account_status,
-		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,residual_funds_account_id,chain_token
 		FROM account_version
 		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL
 		ORDER BY st_from DESC LIMIT 1`, accountID)
@@ -126,7 +150,7 @@ func (s *Store) CurrentAccountVersionTx(ctx context.Context, tx *sql.Tx, account
 	row := tx.QueryRowContext(ctx, s.Dialect().Rebind(`
 		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,account_name,account_status,
-		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,residual_funds_account_id,chain_token
 		FROM account_version
 		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL
 		ORDER BY st_from DESC LIMIT 1`), accountID)
@@ -138,7 +162,7 @@ func (s *Store) LastAccountVersion(ctx context.Context, accountID string) (*mode
 	row := s.QueryRow(ctx, `
 		SELECT version_id,account_id,vt_from,vt_to,st_from,st_to,
 		  recorded_by,record_reason,account_name,account_status,
-		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,chain_token
+		  address_id,product_code,eod_config_id,sweep_optimise,closed_at,residual_funds_account_id,chain_token
 		FROM account_version
 		WHERE account_id=?
 		ORDER BY st_from DESC LIMIT 1`, accountID)
@@ -147,7 +171,7 @@ func (s *Store) LastAccountVersion(ctx context.Context, accountID string) (*mode
 
 func scanAccountVersion(row *sql.Row) (*model.AccountVersion, error) {
 	var v model.AccountVersion
-	var vtTo, stTo, eodConfigID, closedAt, addressID sql.NullString
+	var vtTo, stTo, eodConfigID, closedAt, addressID, residualFundsAccountID sql.NullString
 	var vtFrom, stFrom string
 	var sweepOptimise int
 	if err := row.Scan(
@@ -156,7 +180,7 @@ func scanAccountVersion(row *sql.Row) (*model.AccountVersion, error) {
 		&v.RecordedBy, &v.RecordReason,
 		&v.AccountName, &v.AccountStatus,
 		&addressID, &v.ProductCode,
-		&eodConfigID, &sweepOptimise, &closedAt, &v.ChainToken,
+		&eodConfigID, &sweepOptimise, &closedAt, &residualFundsAccountID, &v.ChainToken,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("account_version %w", errNotFound)
@@ -171,117 +195,101 @@ func scanAccountVersion(row *sql.Row) (*model.AccountVersion, error) {
 	v.EoDConfigID = eodConfigID.String
 	v.SweepOptimise = sweepOptimise != 0
 	v.ClosedAt = dbstore.NullableTimestamp(closedAt)
+	v.ResidualFundsAccountID = residualFundsAccountID.String
 	return &v, nil
 }
 
-// ActiveStandingOrders returns all currently active (not vt/st-closed) standing
-// orders for an account.
-func (s *Store) ActiveStandingOrders(ctx context.Context, accountID string) ([]*model.StandingOrder, error) {
+// InsertAccountOwner inserts a new account owner record.
+func (s *Store) InsertAccountOwner(ctx context.Context, ao *model.AccountOwner) error {
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertAccountOwner(ctx, tx, ao, s.Dialect().Rebind)
+	})
+}
+
+// CurrentAccountOwners returns all active (st_to IS NULL) owners for an account.
+func (s *Store) CurrentAccountOwners(ctx context.Context, accountID string) ([]*model.AccountOwner, error) {
 	rows, err := s.Query(ctx, `
-		SELECT order_id,account_id,vt_from,vt_to,st_from,st_to,
-		  recorded_by,record_reason,
-		  payee_identifier_json,amount_minor,currency,
-		  frequency,first_payment,last_payment,reference,fx_process
-		FROM standing_order
-		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+		SELECT owner_record_id,account_id,identity_id,st_from,st_to,
+		       add_initiated_by_owner,added_by,add_reason,
+		       remove_initiated_by_owner,removed_by,remove_reason
+		FROM account_owner WHERE account_id=? AND st_to IS NULL ORDER BY st_from ASC`, accountID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var result []*model.StandingOrder
-	for rows.Next() {
-		var o model.StandingOrder
-		var vtFrom, stFrom, firstPayment string
-		var vtTo, stTo, lastPayment, reference, fxProcess sql.NullString
-		var payeeJSON string
-		if err := rows.Scan(
-			&o.OrderID, &o.AccountID,
-			&vtFrom, &vtTo, &stFrom, &stTo,
-			&o.RecordedBy, &o.RecordReason,
-			&payeeJSON, &o.AmountMinor, &o.Currency,
-			&o.Frequency, &firstPayment, &lastPayment, &reference, &fxProcess,
-		); err != nil {
-			return nil, err
-		}
-		o.VtFrom, _ = dbstore.ParseTimestamp(vtFrom)
-		o.StFrom, _ = dbstore.ParseTimestamp(stFrom)
-		o.VtTo = dbstore.NullableTimestamp(vtTo)
-		o.StTo = dbstore.NullableTimestamp(stTo)
-		o.FirstPayment, _ = dbstore.ParseTimestamp(firstPayment)
-		o.LastPayment = dbstore.NullableTimestamp(lastPayment)
-		if reference.Valid {
-			o.Reference = reference.String
-		}
-		if fxProcess.Valid {
-			fp := model.FXProcess(fxProcess.String)
-			o.FXProcess = &fp
-		}
-		_ = json.Unmarshal([]byte(payeeJSON), &o.PayeeIdentifier)
-		result = append(result, &o)
-	}
-	return result, rows.Err()
+	return scanAccountOwners(rows)
 }
 
-// ActiveDirectDebitMandates returns all currently active direct debit mandates for an account.
-func (s *Store) ActiveDirectDebitMandates(ctx context.Context, accountID string) ([]*model.DirectDebitMandate, error) {
-	rows, err := s.Query(ctx, `
-		SELECT mandate_id,account_id,vt_from,vt_to,st_from,st_to,
-		  recorded_by,record_reason,
-		  creditor_name,creditor_scheme_id,mandate_reference,max_amount_minor,currency
-		FROM direct_debit_mandate
-		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+// CurrentAccountOwnersTx returns all active owners within an existing transaction.
+func (s *Store) CurrentAccountOwnersTx(ctx context.Context, tx *sql.Tx, accountID string) ([]*model.AccountOwner, error) {
+	rows, err := tx.QueryContext(ctx, s.Dialect().Rebind(`
+		SELECT owner_record_id,account_id,identity_id,st_from,st_to,
+		       add_initiated_by_owner,added_by,add_reason,
+		       remove_initiated_by_owner,removed_by,remove_reason
+		FROM account_owner WHERE account_id=? AND st_to IS NULL ORDER BY st_from ASC`), accountID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var result []*model.DirectDebitMandate
+	return scanAccountOwners(rows)
+}
+
+func scanAccountOwners(rows *sql.Rows) ([]*model.AccountOwner, error) {
+	var result []*model.AccountOwner
 	for rows.Next() {
-		var m model.DirectDebitMandate
-		var vtFrom, stFrom string
-		var vtTo, stTo sql.NullString
-		var maxAmount sql.NullInt64
+		var ao model.AccountOwner
+		var stFrom string
+		var stTo, removeInitiatedBy, removedBy, removeReason sql.NullString
 		if err := rows.Scan(
-			&m.MandateID, &m.AccountID,
-			&vtFrom, &vtTo, &stFrom, &stTo,
-			&m.RecordedBy, &m.RecordReason,
-			&m.CreditorName, &m.CreditorSchemeID, &m.MandateReference,
-			&maxAmount, &m.Currency,
+			&ao.OwnerRecordID, &ao.AccountID, &ao.IdentityID,
+			&stFrom, &stTo,
+			&ao.AddInitiatedByOwnerID, &ao.AddedBy, &ao.AddReason,
+			&removeInitiatedBy, &removedBy, &removeReason,
 		); err != nil {
 			return nil, err
 		}
-		m.VtFrom, _ = dbstore.ParseTimestamp(vtFrom)
-		m.StFrom, _ = dbstore.ParseTimestamp(stFrom)
-		m.VtTo = dbstore.NullableTimestamp(vtTo)
-		m.StTo = dbstore.NullableTimestamp(stTo)
-		if maxAmount.Valid {
-			m.MaxAmountMinor = &maxAmount.Int64
-		}
-		result = append(result, &m)
+		ao.StFrom, _ = dbstore.ParseTimestamp(stFrom)
+		ao.StTo = dbstore.NullableTimestamp(stTo)
+		ao.RemoveInitiatedByOwnerID = removeInitiatedBy.String
+		ao.RemovedBy = removedBy.String
+		ao.RemoveReason = removeReason.String
+		result = append(result, &ao)
 	}
 	return result, rows.Err()
 }
 
-// InsertAccountVersion inserts a new account version (e.g. status change).
-func (s *Store) InsertAccountVersion(ctx context.Context, v *model.AccountVersion) error {
+// CloseAccountOwner closes an owner record by setting st_to and the removal fields.
+func (s *Store) CloseAccountOwner(ctx context.Context, ownerRecordID string, stTo time.Time,
+	removeInitiatedByOwner, removedBy, removeReason string) error {
 	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return insertAccountVersion(ctx, tx, v, s.Dialect().Rebind)
+		return closeAccountOwnerTx(ctx, tx, s.Dialect().Rebind, ownerRecordID, stTo, removeInitiatedByOwner, removedBy, removeReason)
 	})
 }
 
-// CloseAccountVersion sets vt_to and st_to on a version record.
-func (s *Store) CloseAccountVersion(ctx context.Context, versionID string, vtTo, stTo time.Time) error {
-	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(
-			`UPDATE account_version SET vt_to=?, st_to=? WHERE version_id=?`),
-			dbstore.NewTimestamp(vtTo), dbstore.NewTimestamp(stTo), versionID)
-		return err
-	})
+// CloseAccountOwnerTx closes an owner record within an existing transaction.
+func (s *Store) CloseAccountOwnerTx(ctx context.Context, tx *sql.Tx, ownerRecordID string, stTo time.Time,
+	removeInitiatedByOwner, removedBy, removeReason string) error {
+	return closeAccountOwnerTx(ctx, tx, s.Dialect().Rebind, ownerRecordID, stTo, removeInitiatedByOwner, removedBy, removeReason)
 }
 
-// AccountsByOwner returns all account IDs for a given owner identity.
+func closeAccountOwnerTx(ctx context.Context, tx *sql.Tx, rebind func(string) string,
+	ownerRecordID string, stTo time.Time,
+	removeInitiatedByOwner, removedBy, removeReason string) error {
+	_, err := tx.ExecContext(ctx, rebind(`
+		UPDATE account_owner
+		SET st_to=?, remove_initiated_by_owner=?, removed_by=?, remove_reason=?
+		WHERE owner_record_id=?`),
+		dbstore.NewTimestamp(stTo),
+		dbstore.NullStr(removeInitiatedByOwner), dbstore.NullStr(removedBy), dbstore.NullStr(removeReason),
+		ownerRecordID,
+	)
+	return err
+}
+
+// AccountsByOwner returns all account IDs for a given owner identity (current owners only).
 func (s *Store) AccountsByOwner(ctx context.Context, ownerID string) ([]string, error) {
 	rows, err := s.Query(ctx,
-		`SELECT account_id FROM account WHERE owner_identity_id=?`, ownerID)
+		`SELECT DISTINCT account_id FROM account_owner WHERE identity_id=? AND st_to IS NULL`, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -391,4 +399,116 @@ func (s *Store) InsertExternalIdentifier(ctx context.Context, ei *model.External
 		)
 		return err
 	})
+}
+
+// ActiveStandingOrders returns all currently active (not vt/st-closed) standing
+// orders for an account.
+func (s *Store) ActiveStandingOrders(ctx context.Context, accountID string) ([]*model.StandingOrder, error) {
+	rows, err := s.Query(ctx, `
+		SELECT order_id,account_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,
+		  payee_identifier_json,amount_minor,currency,
+		  frequency,first_payment,last_payment,reference,fx_process
+		FROM standing_order
+		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*model.StandingOrder
+	for rows.Next() {
+		var o model.StandingOrder
+		var vtFrom, stFrom, firstPayment string
+		var vtTo, stTo, lastPayment, reference, fxProcess sql.NullString
+		var payeeJSON string
+		if err := rows.Scan(
+			&o.OrderID, &o.AccountID,
+			&vtFrom, &vtTo, &stFrom, &stTo,
+			&o.RecordedBy, &o.RecordReason,
+			&payeeJSON, &o.AmountMinor, &o.Currency,
+			&o.Frequency, &firstPayment, &lastPayment, &reference, &fxProcess,
+		); err != nil {
+			return nil, err
+		}
+		o.VtFrom, _ = dbstore.ParseTimestamp(vtFrom)
+		o.StFrom, _ = dbstore.ParseTimestamp(stFrom)
+		o.VtTo = dbstore.NullableTimestamp(vtTo)
+		o.StTo = dbstore.NullableTimestamp(stTo)
+		o.FirstPayment, _ = dbstore.ParseTimestamp(firstPayment)
+		o.LastPayment = dbstore.NullableTimestamp(lastPayment)
+		if reference.Valid {
+			o.Reference = reference.String
+		}
+		if fxProcess.Valid {
+			fp := model.FXProcess(fxProcess.String)
+			o.FXProcess = &fp
+		}
+		_ = json.Unmarshal([]byte(payeeJSON), &o.PayeeIdentifier)
+		result = append(result, &o)
+	}
+	return result, rows.Err()
+}
+
+// ActiveDirectDebitMandates returns all currently active direct debit mandates for an account.
+func (s *Store) ActiveDirectDebitMandates(ctx context.Context, accountID string) ([]*model.DirectDebitMandate, error) {
+	rows, err := s.Query(ctx, `
+		SELECT mandate_id,account_id,vt_from,vt_to,st_from,st_to,
+		  recorded_by,record_reason,
+		  creditor_name,creditor_scheme_id,mandate_reference,max_amount_minor,currency
+		FROM direct_debit_mandate
+		WHERE account_id=? AND vt_to IS NULL AND st_to IS NULL`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*model.DirectDebitMandate
+	for rows.Next() {
+		var m model.DirectDebitMandate
+		var vtFrom, stFrom string
+		var vtTo, stTo sql.NullString
+		var maxAmount sql.NullInt64
+		if err := rows.Scan(
+			&m.MandateID, &m.AccountID,
+			&vtFrom, &vtTo, &stFrom, &stTo,
+			&m.RecordedBy, &m.RecordReason,
+			&m.CreditorName, &m.CreditorSchemeID, &m.MandateReference,
+			&maxAmount, &m.Currency,
+		); err != nil {
+			return nil, err
+		}
+		m.VtFrom, _ = dbstore.ParseTimestamp(vtFrom)
+		m.StFrom, _ = dbstore.ParseTimestamp(stFrom)
+		m.VtTo = dbstore.NullableTimestamp(vtTo)
+		m.StTo = dbstore.NullableTimestamp(stTo)
+		if maxAmount.Valid {
+			m.MaxAmountMinor = &maxAmount.Int64
+		}
+		result = append(result, &m)
+	}
+	return result, rows.Err()
+}
+
+// InsertAccountVersion inserts a new account version (e.g. status change).
+func (s *Store) InsertAccountVersion(ctx context.Context, v *model.AccountVersion) error {
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return insertAccountVersion(ctx, tx, v, s.Dialect().Rebind)
+	})
+}
+
+// CloseAccountVersion sets vt_to and st_to on a version record.
+func (s *Store) CloseAccountVersion(ctx context.Context, versionID string, vtTo, stTo time.Time) error {
+	return s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.Dialect().Rebind(
+			`UPDATE account_version SET vt_to=?, st_to=? WHERE version_id=?`),
+			dbstore.NewTimestamp(vtTo), dbstore.NewTimestamp(stTo), versionID)
+		return err
+	})
+}
+
+// CloseAccountVersionTx closes an account version within an existing transaction.
+func (s *Store) CloseAccountVersionTx(ctx context.Context, tx *sql.Tx, versionID string, vtTo, stTo time.Time) error {
+	_, err := tx.ExecContext(ctx, s.Dialect().Rebind(
+		`UPDATE account_version SET vt_to=?, st_to=? WHERE version_id=?`),
+		dbstore.NewTimestamp(vtTo), dbstore.NewTimestamp(stTo), versionID)
+	return err
 }

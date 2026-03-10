@@ -220,22 +220,64 @@ func (ks *kycService) CurrentStatus(ctx context.Context, identityID model.ID) (*
 	return status, nil
 }
 
+// RecomputeUsability re-derives the account's usability from the KYC state of
+// all its current owners and persists the result.
+func (ks *kycService) RecomputeUsability(ctx context.Context, accountID, principalID model.ID) error {
+	return ks.recomputeUsability(ctx, accountID, "", principalID, model.Now())
+}
+
 // recomputeUsability derives and persists the new usability level for an account
-// based on current KYC outcomes across all active jurisdictions.
+// based on KYC outcomes across all current owners.
 func (ks *kycService) recomputeUsability(ctx context.Context, accountID, identityID model.ID, principalID model.ID, now time.Time) error {
-	kycStatus, err := ks.CurrentStatus(ctx, identityID)
+	owners, err := ks.svc.store.CurrentAccountOwners(ctx, accountID)
 	if err != nil {
 		return err
+	}
+
+	if len(owners) == 0 {
+		usability := &model.AccountUsabilityState{
+			StateID:         model.NewID(),
+			AccountID:       accountID,
+			ComputedAt:      now,
+			UsabilityLevel:  model.UsabilityBlocked,
+			BlockingReasons: []string{"NO_OWNERS"},
+			StFrom:          now,
+		}
+		return ks.svc.store.UpsertAccountUsability(ctx, usability)
+	}
+
+	worstLevel := model.UsabilityFull
+	for _, owner := range owners {
+		kycStatus, err := ks.CurrentStatus(ctx, owner.IdentityID)
+		if err != nil {
+			continue
+		}
+		level := kycStatus.OverallLevel
+		// If the address-based check found no jurisdictions, fall back to direct
+		// KYC records (e.g. records created without an associated address).
+		if len(kycStatus.Jurisdictions) == 0 {
+			if recs, err := ks.svc.store.LatestKYCRecordsByIdentity(ctx, owner.IdentityID); err == nil {
+				for _, rec := range recs {
+					l := outcomeToUsability(rec.Outcome, model.AddressRolePrimary)
+					if usabilityOrdinal(l) < usabilityOrdinal(level) {
+						level = l
+					}
+				}
+			}
+		}
+		if usabilityOrdinal(level) < usabilityOrdinal(worstLevel) {
+			worstLevel = level
+		}
 	}
 
 	usability := &model.AccountUsabilityState{
 		StateID:        model.NewID(),
 		AccountID:      accountID,
 		ComputedAt:     now,
-		UsabilityLevel: kycStatus.OverallLevel,
+		UsabilityLevel: worstLevel,
 		StFrom:         now,
 	}
-	if kycStatus.OverallLevel != model.UsabilityFull {
+	if worstLevel != model.UsabilityFull {
 		usability.BlockingReasons = []string{"KYC_REVIEW_OUTCOME"}
 	}
 	return ks.svc.store.UpsertAccountUsability(ctx, usability)

@@ -92,6 +92,15 @@ const (
 
 // ─── Account types ────────────────────────────────────────────────────────────
 
+// OwnershipType classifies how many owners an account has and what rules apply.
+type OwnershipType string
+
+const (
+	OwnershipSole     OwnershipType = "SOLE"     // exactly 1 owner; immutable
+	OwnershipJoint    OwnershipType = "JOINT"    // exactly 2 owners; immutable
+	OwnershipMultiple OwnershipType = "MULTIPLE" // N ≥ 1 owners; mutable
+)
+
 // AccountStatus is the lifecycle state of an account.
 type AccountStatus string
 
@@ -488,6 +497,8 @@ const (
 	EventAccountCreated           EventType = "AccountCreated"                   // new account opened
 	EventAccountStatusChanged     EventType = "AccountStatusChanged"             // account status transitioned (e.g. PENDING → ACTIVE)
 	EventAccountClosed            EventType = "AccountClosed"                    // account fully closed
+	EventAccountOwnerAdded        EventType = "AccountOwnerAdded"                // owner added to a MULTIPLE account
+	EventAccountOwnerRemoved      EventType = "AccountOwnerRemoved"              // owner removed from a MULTIPLE account
 	EventBucketCreated            EventType = "BucketCreated"                    // new bucket added to an account
 	EventBucketClosed             EventType = "BucketClosed"                     // bucket closed (residual swept)
 	EventBucketConfigChanged      EventType = "BucketConfigurationChanged"       // bucket rule-set updated

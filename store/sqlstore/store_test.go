@@ -105,7 +105,7 @@ func TestInsertAndGetAccount(t *testing.T) {
 
 	acct := &model.Account{
 		AccountID:       accountID,
-		OwnerIdentityID: idID,
+		OwnershipType:   model.OwnershipSole,
 		DefaultBucketID: bucketID,
 		OpenedAt:        now,
 		CreatedAt:       now,
@@ -143,7 +143,15 @@ func TestInsertAndGetAccount(t *testing.T) {
 	if err := s.InsertBucketRuleSet(ctx, &model.BucketRuleSet{RuleSetID: bv.RuleSetID, CreatedAt: now, CreatedBy: p}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.InsertAccountWithDefaultBucket(ctx, acct, av, def, bv, bal); err != nil {
+	owners := []*model.AccountOwner{{
+		OwnerRecordID: model.NewID(),
+		AccountID:     accountID,
+		IdentityID:    idID,
+		StFrom:        now,
+		AddedBy:       p,
+		AddReason:     "test",
+	}}
+	if err := s.InsertAccountWithDefaultBucket(ctx, acct, av, owners, def, bv, bal); err != nil {
 		t.Fatalf("InsertAccountWithDefaultBucket: %v", err)
 	}
 
@@ -254,9 +262,18 @@ func seedFullAccount(t *testing.T, s *sqlstore.Store) (idID, accountID, bucketID
 	accountID = model.NewID()
 	rsID := model.NewID()
 	s.InsertBucketRuleSet(ctx, &model.BucketRuleSet{RuleSetID: rsID, CreatedAt: now, CreatedBy: p})
+	seedOwners := []*model.AccountOwner{{
+		OwnerRecordID: model.NewID(),
+		AccountID:     accountID,
+		IdentityID:    idID,
+		StFrom:        now,
+		AddedBy:       p,
+		AddReason:     "seed",
+	}}
 	s.InsertAccountWithDefaultBucket(ctx,
-		&model.Account{AccountID: accountID, OwnerIdentityID: idID, DefaultBucketID: bucketID, OpenedAt: now, CreatedAt: now, CreatedBy: p},
+		&model.Account{AccountID: accountID, OwnershipType: model.OwnershipSole, DefaultBucketID: bucketID, OpenedAt: now, CreatedAt: now, CreatedBy: p},
 		&model.AccountVersion{VersionID: model.NewID(), AccountID: accountID, BiTemporalRecord: model.BiTemporalRecord{VtFrom: now, StFrom: now, RecordedBy: p}, AccountName: "Test", AccountStatus: model.AccountStatusActive, ProductCode: "STD", ChainToken: "tok"},
+		seedOwners,
 		&model.BucketDefinition{BucketID: bucketID, AccountID: accountID, Currency: "GBP", IsDefault: true, OpenedAt: now, CreatedAt: now, CreatedBy: p},
 		&model.BucketVersion{VersionID: model.NewID(), BucketID: bucketID, BiTemporalRecord: model.BiTemporalRecord{VtFrom: now, StFrom: now, RecordedBy: p}, BucketName: "Default", BucketStatus: model.BucketStatusActive, TypeTraits: []model.BucketTypeTrait{model.TraitTransactional}, RuleSetID: rsID, ChainToken: "tok"},
 		&model.BucketBalance{BalanceID: model.NewID(), BucketID: bucketID, AccountID: accountID, StFrom: now, Currency: "GBP"},
@@ -276,7 +293,7 @@ func TestInsertAccount_Direct(t *testing.T) {
 	bucketID := model.NewID()
 	accountID := model.NewID()
 
-	acct := &model.Account{AccountID: accountID, OwnerIdentityID: idID, DefaultBucketID: bucketID, OpenedAt: now, CreatedAt: now, CreatedBy: p}
+	acct := &model.Account{AccountID: accountID, OwnershipType: model.OwnershipSole, DefaultBucketID: bucketID, OpenedAt: now, CreatedAt: now, CreatedBy: p}
 	av := &model.AccountVersion{
 		VersionID: model.NewID(), AccountID: accountID,
 		BiTemporalRecord: model.BiTemporalRecord{VtFrom: now, StFrom: now, RecordedBy: p, RecordReason: "test"},
@@ -299,21 +316,16 @@ func TestInsertAccount_Direct(t *testing.T) {
 func TestAccountsByOwner(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
-	_, accountID, _ := seedFullAccount(t, s)
+	idID, accountID, _ := seedFullAccount(t, s)
 
-	// Fetch the account to get the owner.
-	acct, err := s.GetAccount(ctx, accountID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ids, err := s.AccountsByOwner(ctx, acct.OwnerIdentityID)
+	ids, err := s.AccountsByOwner(ctx, idID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ids) == 0 {
 		t.Error("expected at least one account")
 	}
+	_ = accountID
 }
 
 func TestLastAccountVersion(t *testing.T) {
@@ -1165,5 +1177,86 @@ func TestUpdateTransactionStatusAndMarkReversed(t *testing.T) {
 	reversalID := model.NewID()
 	if err := s.MarkEntryReversed(ctx, entryID, reversalID); err != nil {
 		t.Fatalf("MarkEntryReversed: %v", err)
+	}
+}
+
+func TestInsertAndCurrentAccountOwners(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	idID, accountID, _ := seedFullAccount(t, s)
+
+	now := model.Now()
+	p := model.NewID()
+
+	// The seed already created one owner. Verify it's returned.
+	owners, err := s.CurrentAccountOwners(ctx, accountID)
+	if err != nil {
+		t.Fatalf("CurrentAccountOwners: %v", err)
+	}
+	if len(owners) != 1 {
+		t.Errorf("expected 1 owner from seed, got %d", len(owners))
+	}
+	if owners[0].IdentityID != idID {
+		t.Errorf("identity ID: got %s, want %s", owners[0].IdentityID, idID)
+	}
+
+	// Add a second identity.
+	id2 := model.NewID()
+	s.InsertIdentity(ctx, &model.Identity{IdentityID: id2, IdentityType: model.IdentityTypeNaturalPerson, CreatedAt: now, CreatedBy: p})
+	ao := &model.AccountOwner{
+		OwnerRecordID:         model.NewID(),
+		AccountID:             accountID,
+		IdentityID:            id2,
+		StFrom:                now,
+		AddInitiatedByOwnerID: idID,
+		AddedBy:               p,
+		AddReason:             "test add",
+	}
+	if err := s.InsertAccountOwner(ctx, ao); err != nil {
+		t.Fatalf("InsertAccountOwner: %v", err)
+	}
+
+	owners, err = s.CurrentAccountOwners(ctx, accountID)
+	if err != nil {
+		t.Fatalf("CurrentAccountOwners after add: %v", err)
+	}
+	if len(owners) != 2 {
+		t.Errorf("expected 2 owners, got %d", len(owners))
+	}
+}
+
+func TestCloseAccountOwner(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	idID, accountID, _ := seedFullAccount(t, s)
+
+	now := model.Now()
+
+	owners, _ := s.CurrentAccountOwners(ctx, accountID)
+	if len(owners) != 1 {
+		t.Fatalf("expected 1 owner, got %d", len(owners))
+	}
+
+	if err := s.CloseAccountOwner(ctx, owners[0].OwnerRecordID, now, idID, idID, "closing"); err != nil {
+		t.Fatalf("CloseAccountOwner: %v", err)
+	}
+
+	active, _ := s.CurrentAccountOwners(ctx, accountID)
+	if len(active) != 0 {
+		t.Errorf("expected 0 active owners after close, got %d", len(active))
+	}
+}
+
+func TestAccountsByOwnerViaOwnerTable(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	idID, _, _ := seedFullAccount(t, s)
+
+	ids, err := s.AccountsByOwner(ctx, idID)
+	if err != nil {
+		t.Fatalf("AccountsByOwner: %v", err)
+	}
+	if len(ids) != 1 {
+		t.Errorf("expected 1 account, got %d", len(ids))
 	}
 }

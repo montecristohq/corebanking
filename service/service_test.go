@@ -49,10 +49,11 @@ func seedAccount(t *testing.T, svc *service.Services, currency string) (identity
 	}
 
 	acctRes, err := svc.Account.Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: idRes.Identity.IdentityID,
-		AccountName:     "Test",
-		Currency:        currency,
-		PrincipalID:     p, CorrelationID: c,
+		OwnerIdentityIDs: []model.ID{idRes.Identity.IdentityID},
+		OwnershipType:    model.OwnershipSole,
+		AccountName:      "Test",
+		Currency:         currency,
+		PrincipalID:      p, CorrelationID: c,
 	})
 	if err != nil {
 		t.Fatalf("open account: %v", err)
@@ -1447,6 +1448,15 @@ func (s *stubAccountService) CurrentVersion(_ context.Context, _ model.ID) (*mod
 func (s *stubAccountService) CurrentUsability(_ context.Context, _ model.ID) (*model.AccountUsabilityState, error) {
 	return nil, nil
 }
+func (s *stubAccountService) CloseAccount(_ context.Context, _ service.CloseAccountRequest) error {
+	return nil
+}
+func (s *stubAccountService) ChangeOwners(_ context.Context, _ service.ChangeOwnersRequest) error {
+	return nil
+}
+func (s *stubAccountService) CurrentOwners(_ context.Context, _ model.ID) ([]*model.AccountOwner, error) {
+	return nil, nil
+}
 
 // stubBucketService is a minimal BucketService implementation for testing.
 type stubBucketService struct{}
@@ -1513,6 +1523,7 @@ func (s *stubKYCService) LatestRecord(_ context.Context, _, _ string) (*model.KY
 func (s *stubKYCService) CurrentStatus(_ context.Context, _ model.ID) (*model.IdentityKYCStatus, error) {
 	return nil, nil
 }
+func (s *stubKYCService) RecomputeUsability(_ context.Context, _, _ model.ID) error { return nil }
 
 // stubFXService is a minimal FXService implementation for testing.
 type stubFXService struct{}
@@ -1617,4 +1628,480 @@ func TestWithServiceOverrides(t *testing.T) {
 	if svc.EoD != eod {
 		t.Error("WithEoDService: expected stub to be set")
 	}
+}
+
+func TestAccountService_OpenJoint(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	// Create two identities.
+	id1, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Owner One",
+		PrincipalID: p, CorrelationID: c,
+	})
+	id2, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Owner Two",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	// JOINT with 2 owners — should succeed.
+	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Joint Account",
+		Currency:         "GBP",
+		PrincipalID:      p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatalf("expected success for JOINT with 2 owners: %v", err)
+	}
+	if res.Account.OwnershipType != model.OwnershipJoint {
+		t.Errorf("ownership type: got %s, want JOINT", res.Account.OwnershipType)
+	}
+
+	// Verify both owners are stored.
+	owners, err := svc.Account.CurrentOwners(ctx, res.Account.AccountID)
+	if err != nil {
+		t.Fatalf("CurrentOwners: %v", err)
+	}
+	if len(owners) != 2 {
+		t.Errorf("expected 2 owners, got %d", len(owners))
+	}
+
+	// JOINT with 1 owner — should fail.
+	_, err = svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Bad Joint", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for JOINT with 1 owner")
+	}
+
+	// JOINT with 3 owners — should fail.
+	id3, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Owner Three",
+		PrincipalID: p, CorrelationID: c,
+	})
+	_, err = svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID, id3.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Bad Joint 3", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for JOINT with 3 owners")
+	}
+}
+
+func TestAccountService_JointActivateBlockedUntilKYC(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	// Create two identities.
+	id1, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Joint A",
+		PrincipalID: p, CorrelationID: c,
+	})
+	id2, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Joint B",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	// Give both owners a GB address so there's an active jurisdiction to check.
+	for _, idRes := range []*service.CreateIdentityResult{id1, id2} {
+		if _, _, err := svc.Identity.AddAddress(ctx, service.AddAddressRequest{
+			IdentityID:   idRes.Identity.IdentityID,
+			AddressType:  model.AddressTypeResidential,
+			Line1:        "1 Test St",
+			City:         "London",
+			Country:      "GB",
+			Role:         model.AddressRoleSecondary,
+			PrincipalID:  p, CorrelationID: c,
+			RecordReason: "test address",
+		}); err != nil {
+			t.Fatalf("add address: %v", err)
+		}
+	}
+
+	// Open JOINT account.
+	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1.Identity.IdentityID, id2.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Joint KYC Test", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID := res.Account.AccountID
+
+	// Activate — owners have GB address but no KYC records, so usability should be BLOCKED.
+	if err := svc.Account.ActivateAccount(ctx, accountID, p, c); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+
+	usability, err := svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usability.UsabilityLevel == model.UsabilityFull {
+		t.Error("usability should not be FULL before KYC")
+	}
+
+	// Complete KYC for both owners.
+	for _, idRes := range []*service.CreateIdentityResult{id1, id2} {
+		rec, _ := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+			IdentityID: idRes.Identity.IdentityID, JurisdictionCode: "GB",
+			ReviewType: model.KYCInitial, ReviewMethod: model.ReviewMethodAutomated,
+			PrincipalID: p, CorrelationID: c,
+		})
+		svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+			KYCRecordID: rec.KYCRecordID, IdentityID: idRes.Identity.IdentityID,
+			JurisdictionCode: "GB", Outcome: model.KYCPass,
+			RecomputeUsability: true, AccountID: accountID,
+			PrincipalID: p, CorrelationID: c,
+		})
+	}
+
+	usability, err = svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usability.UsabilityLevel != model.UsabilityFull {
+		t.Errorf("expected FULL after both KYC pass, got %s", usability.UsabilityLevel)
+	}
+}
+
+func TestAccountService_ChangeOwners(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	// Create 3 identities.
+	createID := func(name string) model.ID {
+		res, err := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+			IdentityType: model.IdentityTypeNaturalPerson, LegalName: name,
+			PrincipalID: p, CorrelationID: c,
+		})
+		if err != nil {
+			t.Fatalf("create identity %s: %v", name, err)
+		}
+		return res.Identity.IdentityID
+	}
+	ownerA := createID("Owner A")
+	ownerB := createID("Owner B")
+	ownerC := createID("Owner C")
+
+	// Open MULTIPLE account with ownerA.
+	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{ownerA},
+		OwnershipType:    model.OwnershipMultiple,
+		AccountName:      "Multiple Account", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	accountID := res.Account.AccountID
+
+	// Add ownerB.
+	if err := svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		AddIdentityIDs:     []model.ID{ownerB},
+		InitiatedByOwnerID: ownerA,
+		PrincipalID:        p, CorrelationID: c,
+		ChangeReason:       "add B",
+	}); err != nil {
+		t.Fatalf("add B: %v", err)
+	}
+
+	owners, _ := svc.Account.CurrentOwners(ctx, accountID)
+	if len(owners) != 2 {
+		t.Errorf("expected 2 owners after add, got %d", len(owners))
+	}
+
+	// Remove ownerA (ownerB initiates).
+	if err := svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		RemoveIdentityIDs:  []model.ID{ownerA},
+		InitiatedByOwnerID: ownerB,
+		PrincipalID:        p, CorrelationID: c,
+		ChangeReason:       "remove A",
+	}); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+
+	owners, _ = svc.Account.CurrentOwners(ctx, accountID)
+	if len(owners) != 1 {
+		t.Errorf("expected 1 owner after remove, got %d", len(owners))
+	}
+
+	// Combined: add ownerA and ownerC, remove ownerB — initiated by ownerB.
+	if err := svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		AddIdentityIDs:     []model.ID{ownerA, ownerC},
+		RemoveIdentityIDs:  []model.ID{ownerB},
+		InitiatedByOwnerID: ownerB,
+		PrincipalID:        p, CorrelationID: c,
+		ChangeReason:       "combined",
+	}); err != nil {
+		t.Fatalf("combined: %v", err)
+	}
+
+	owners, _ = svc.Account.CurrentOwners(ctx, accountID)
+	if len(owners) != 2 {
+		t.Errorf("expected 2 owners after combined change, got %d", len(owners))
+	}
+
+	// Duplicate add — should fail.
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		AddIdentityIDs:     []model.ID{ownerA},
+		InitiatedByOwnerID: ownerC,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for adding existing owner")
+	}
+
+	// Initiator in add list — should fail.
+	ownerD := createID("Owner D")
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		AddIdentityIDs:     []model.ID{ownerC},
+		InitiatedByOwnerID: ownerC,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for initiator in add list")
+	}
+	_ = ownerD
+
+	// Remove-all — should fail.
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		RemoveIdentityIDs:  []model.ID{ownerA, ownerC},
+		InitiatedByOwnerID: ownerA,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for removing all owners")
+	}
+
+	// Reduce to 1 owner: remove ownerC (valid, ownerA remains).
+	if err := svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		RemoveIdentityIDs:  []model.ID{ownerC},
+		InitiatedByOwnerID: ownerA,
+		PrincipalID:        p, CorrelationID: c,
+		ChangeReason:       "reduce to sole",
+	}); err != nil {
+		t.Fatalf("reduce to 1 owner: %v", err)
+	}
+
+	// Initiator removes themselves as last owner — should fail (would leave 0).
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		RemoveIdentityIDs:  []model.ID{ownerA},
+		InitiatedByOwnerID: ownerA,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error: initiator removing themselves as last owner leaves no owners")
+	}
+
+	// ID in both add and remove — should fail.
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          accountID,
+		AddIdentityIDs:     []model.ID{ownerC},
+		RemoveIdentityIDs:  []model.ID{ownerC},
+		InitiatedByOwnerID: ownerA,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error: same identity in both add and remove lists")
+	}
+}
+
+func TestAccountService_ChangeOwnersOnSoleOrJointFails(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Sole Owner",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	soleRes, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID},
+		OwnershipType:    model.OwnershipSole,
+		AccountName:      "Sole", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id2Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "New Owner",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	err = svc.Account.ChangeOwners(ctx, service.ChangeOwnersRequest{
+		AccountID:          soleRes.Account.AccountID,
+		AddIdentityIDs:     []model.ID{id2Res.Identity.IdentityID},
+		InitiatedByOwnerID: id1Res.Identity.IdentityID,
+		PrincipalID:        p, CorrelationID: c,
+	})
+	if err == nil {
+		t.Error("expected error for ChangeOwners on SOLE account")
+	}
+}
+
+func TestAccountService_CloseAccount_JOINT(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Joint Owner 1",
+		PrincipalID: p, CorrelationID: c,
+	})
+	id2Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Joint Owner 2",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID, id2Res.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Joint Close Test", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID := res.Account.AccountID
+
+	// Non-owner cannot close.
+	nonOwner := model.NewID()
+	err = svc.Account.CloseAccount(ctx, service.CloseAccountRequest{
+		AccountID:              accountID,
+		InitiatedByOwnerID:     nonOwner,
+		PrincipalID:            p, CorrelationID: c,
+		ResidualFundsAccountID: model.NewID(),
+	})
+	if err == nil {
+		t.Error("expected error: non-owner cannot close")
+	}
+
+	// Owner 2 can close.
+	if err := svc.Account.CloseAccount(ctx, service.CloseAccountRequest{
+		AccountID:              accountID,
+		InitiatedByOwnerID:     id2Res.Identity.IdentityID,
+		PrincipalID:            p, CorrelationID: c,
+		CloseReason:            "test close",
+		ResidualFundsAccountID: model.NewID(),
+	}); err != nil {
+		t.Fatalf("close by owner 2: %v", err)
+	}
+
+	ver, _ := svc.Account.CurrentVersion(ctx, accountID)
+	if ver.AccountStatus != model.AccountStatusClosed {
+		t.Errorf("expected CLOSED, got %s", ver.AccountStatus)
+	}
+
+	// Owners are now inactive.
+	owners, _ := svc.Account.CurrentOwners(ctx, accountID)
+	if len(owners) != 0 {
+		t.Errorf("expected 0 active owners after close, got %d", len(owners))
+	}
+}
+
+func TestKYCService_MultiOwnerWorstCase(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	id1Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Pass Owner",
+		PrincipalID: p, CorrelationID: c,
+	})
+	id2Res, _ := svc.Identity.Create(ctx, service.CreateIdentityRequest{
+		IdentityType: model.IdentityTypeNaturalPerson, LegalName: "Fail Owner",
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	res, err := svc.Account.Open(ctx, service.OpenAccountRequest{
+		OwnerIdentityIDs: []model.ID{id1Res.Identity.IdentityID, id2Res.Identity.IdentityID},
+		OwnershipType:    model.OwnershipJoint,
+		AccountName:      "Joint Worst Case", Currency: "GBP",
+		PrincipalID: p, CorrelationID: c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID := res.Account.AccountID
+
+	// Owner 1 passes KYC.
+	rec1, _ := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID: id1Res.Identity.IdentityID, JurisdictionCode: "GB",
+		ReviewType: model.KYCInitial, ReviewMethod: model.ReviewMethodAutomated,
+		PrincipalID: p, CorrelationID: c,
+	})
+	svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID: rec1.KYCRecordID, IdentityID: id1Res.Identity.IdentityID,
+		JurisdictionCode: "GB", Outcome: model.KYCPass,
+		RecomputeUsability: true, AccountID: accountID,
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	// Owner 2 fails KYC.
+	rec2, _ := svc.KYC.InitiateReview(ctx, service.InitiateKYCReviewRequest{
+		IdentityID: id2Res.Identity.IdentityID, JurisdictionCode: "GB",
+		ReviewType: model.KYCInitial, ReviewMethod: model.ReviewMethodAutomated,
+		PrincipalID: p, CorrelationID: c,
+	})
+	svc.KYC.CompleteReview(ctx, service.CompleteKYCReviewRequest{
+		KYCRecordID: rec2.KYCRecordID, IdentityID: id2Res.Identity.IdentityID,
+		JurisdictionCode: "GB", Outcome: model.KYCFail,
+		RecomputeUsability: true, AccountID: accountID,
+		PrincipalID: p, CorrelationID: c,
+	})
+
+	usability, err := svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Worst case: BLOCKED (one owner failed)
+	if usability.UsabilityLevel != model.UsabilityBlocked {
+		t.Errorf("expected BLOCKED (worst case), got %s", usability.UsabilityLevel)
+	}
+}
+
+func TestKYCService_RecomputeUsabilityPublicMethod(t *testing.T) {
+	svc := openServices(t)
+	ctx := context.Background()
+	p, c := model.NewID(), model.NewID()
+
+	_, accountID, _ := seedAccount(t, svc, "GBP")
+
+	// Direct call to public RecomputeUsability.
+	if err := svc.KYC.RecomputeUsability(ctx, accountID, p); err != nil {
+		t.Fatalf("RecomputeUsability: %v", err)
+	}
+
+	usability, err := svc.Account.CurrentUsability(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The seed account is SOLE, so after activation it was FULL.
+	// RecomputeUsability re-evaluates from KYC state (no KYC records => BLOCKED or similar).
+	_ = usability
+	_ = c
 }

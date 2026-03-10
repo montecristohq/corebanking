@@ -93,12 +93,12 @@ func main() {
 	// ─── 3. Open account ───────────────────────────────────────────────────
 
 	acctResult, err := bank.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: identityID,
-		AccountName:     "Jane Smith Current",
-		ProductCode:     "RETAIL_CURRENT",
-		Currency:        "GBP",
-		PrincipalID:     principal,
-		CorrelationID:   correlation,
+		OwnerIdentityIDs: []model.ID{identityID},
+		AccountName:      "Jane Smith Current",
+		ProductCode:      "RETAIL_CURRENT",
+		Currency:         "GBP",
+		PrincipalID:      principal,
+		CorrelationID:    correlation,
 	})
 	if err != nil {
 		log.Fatal("open account:", err)

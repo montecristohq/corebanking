@@ -47,12 +47,12 @@ func main() {
 	}
 
 	acctResult, err := bank.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: idResult.Identity.IdentityID,
-		AccountName:     "Robert Chen Savings",
-		ProductCode:     "SAVINGS_PLATFORM",
-		Currency:        "GBP",
-		PrincipalID:     principal,
-		CorrelationID:   correlation,
+		OwnerIdentityIDs: []model.ID{idResult.Identity.IdentityID},
+		AccountName:      "Robert Chen Savings",
+		ProductCode:      "SAVINGS_PLATFORM",
+		Currency:         "GBP",
+		PrincipalID:      principal,
+		CorrelationID:    correlation,
 	})
 	if err != nil {
 		log.Fatal(err)

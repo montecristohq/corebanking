@@ -67,11 +67,11 @@ func seed(t *testing.T, b corebanking.Bank, currency string) (identityID, accoun
 	}
 
 	acct, err := b.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: id.Identity.IdentityID,
-		AccountName:     "Test Account",
-		Currency:        currency,
-		PrincipalID:     p,
-		CorrelationID:   c,
+		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
+		AccountName:      "Test Account",
+		Currency:         currency,
+		PrincipalID:      p,
+		CorrelationID:    c,
 	})
 	if err != nil {
 		t.Fatal("open account:", err)
@@ -112,11 +112,11 @@ func Example_openAccount() {
 	}
 
 	acct, err := bank.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: id.Identity.IdentityID,
-		AccountName:     "Alice Example Current",
-		Currency:        "GBP",
-		PrincipalID:     p,
-		CorrelationID:   model.NewID(),
+		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
+		AccountName:      "Alice Example Current",
+		Currency:         "GBP",
+		PrincipalID:      p,
+		CorrelationID:    model.NewID(),
 	})
 	if err != nil {
 		panic(err)
@@ -151,11 +151,11 @@ func Example_postTransfer() {
 		CorrelationID: c,
 	})
 	acct, _ := bank.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: id.Identity.IdentityID,
-		AccountName:     "Bob Current",
-		Currency:        "GBP",
-		PrincipalID:     p,
-		CorrelationID:   c,
+		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
+		AccountName:      "Bob Current",
+		Currency:         "GBP",
+		PrincipalID:      p,
+		CorrelationID:    c,
 	})
 	_ = bank.Account().ActivateAccount(ctx, acct.Account.AccountID, p, c)
 
@@ -218,11 +218,11 @@ func TestOpenAccount_PendingStatus(t *testing.T) {
 	}
 
 	acct, err := b.Account().Open(ctx, service.OpenAccountRequest{
-		OwnerIdentityID: id.Identity.IdentityID,
-		AccountName:     "Test",
-		Currency:        "GBP",
-		PrincipalID:     p,
-		CorrelationID:   c,
+		OwnerIdentityIDs: []model.ID{id.Identity.IdentityID},
+		AccountName:      "Test",
+		Currency:         "GBP",
+		PrincipalID:      p,
+		CorrelationID:    c,
 	})
 	if err != nil {
 		t.Fatal(err)
